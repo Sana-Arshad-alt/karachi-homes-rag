@@ -11,4 +11,7 @@ data/raw/
 chroma_db/
 users.db
 results_*.txt
+.vscode/
 data/clean/*.csv
+static/index-*.html
+static/index_*.html

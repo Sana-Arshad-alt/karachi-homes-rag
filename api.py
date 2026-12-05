@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -17,7 +18,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
+import agent
 import rag
+import tools
 
 BASE = Path(__file__).parent
 DB_PATH = BASE / "users.db"
@@ -29,11 +32,13 @@ MAX_MESSAGE_CHARS = 1000
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 app = FastAPI(title="Karachi Homes Realty Assistant")
-lock = threading.Lock()   
-histories = {}          
-attempts = defaultdict(deque) 
+lock = threading.Lock()   # rag keeps some state in memory: one question at a time
+AGENT_MODE = os.getenv("AGENT_MODE", "1") == "1"  # 0 = plain RAG answers, no tools
+histories = {}            # chat_id -> list of (user_message, bot_reply) for follow-up questions
+attempts = defaultdict(deque)  # rate-limit buckets: key -> timestamps
 
-# database
+
+# ---------------------------------------------------------------- database
 def db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -74,7 +79,7 @@ def init_db():
         conn.commit()
 
 
-# passwords
+# ---------------------------------------------------------------- passwords
 def hash_password(password):
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERATIONS)
@@ -92,7 +97,8 @@ def verify_password(password, stored):
 
 DUMMY_HASH = hash_password("dummy-password")  # keeps login timing similar for unknown emails
 
-# sessions
+
+# ---------------------------------------------------------------- sessions
 def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -104,6 +110,7 @@ def start_session(conn, user_id, response):
     conn.execute("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
                  (token_hash(token), user_id, expires))
     conn.commit()
+    # add secure=True when the site is served over HTTPS
     response.set_cookie(COOKIE, token, max_age=SESSION_DAYS * 86400, httponly=True, samesite="lax")
 
 
@@ -122,7 +129,7 @@ def current_user(request: Request):
     return dict(row)
 
 
-# rate limiting
+# ---------------------------------------------------------------- rate limiting
 def is_blocked(key, limit, window):
     now = time.time()
     q = attempts[key]
@@ -139,7 +146,7 @@ def client_ip(request):
     return request.client.host if request.client else "unknown"
 
 
-# chats
+# ---------------------------------------------------------------- chats
 def latest_chat_id(conn, user_id):
     row = conn.execute("SELECT id FROM chats WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user_id,)).fetchone()
     if row:
@@ -162,7 +169,7 @@ def rag_history(conn, chat_id):
     return pairs[-6:]
 
 
-# errors and headers
+# ---------------------------------------------------------------- errors and headers
 @app.exception_handler(HTTPException)
 async def http_error(request, exc):
     return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
@@ -276,14 +283,58 @@ def me(user=Depends(current_user)):
 def get_history(user=Depends(current_user)):
     with closing(db()) as conn:
         chat_id = latest_chat_id(conn, user["id"])
-        rows = conn.execute("SELECT role, text, cards, info FROM messages WHERE chat_id = ? ORDER BY id",
+        rows = conn.execute("SELECT id, role, text, cards, info FROM messages WHERE chat_id = ? ORDER BY id",
                             (chat_id,)).fetchall()
     return {"messages": [
-        {"role": r["role"], "text": r["text"],
+        {"id": r["id"], "role": r["role"], "text": r["text"],
          "cards": json.loads(r["cards"]) if r["cards"] else [],
          "info": json.loads(r["info"]) if r["info"] else None}
         for r in rows
     ]}
+
+
+class ReplyRequest(BaseModel):
+    text: str
+
+
+@app.get("/updates")
+def updates(after: int = 0, user=Depends(current_user)):
+    with closing(db()) as conn:
+        chat_id = latest_chat_id(conn, user["id"])
+    return tools.chat_updates(user["id"], chat_id, after)
+
+
+@app.get("/inbox")
+def get_inbox(user=Depends(current_user)):
+    return {"items": tools.inbox_list(user["id"])}
+
+
+@app.get("/inbox/{esc_id}")
+def get_inbox_thread(esc_id: int, user=Depends(current_user)):
+    data = tools.inbox_thread(user["id"], esc_id)
+    if not data:
+        raise HTTPException(404, "Not found.")
+    return data
+
+
+@app.post("/inbox/{esc_id}/reply")
+def post_inbox_reply(esc_id: int, req: ReplyRequest, user=Depends(current_user)):
+    result = tools.inbox_reply(user["id"], esc_id, req.text)
+    if "error" in result:
+        raise HTTPException(404 if result["error"] == "not found" else 400, result["error"])
+    return {"ok": True}
+
+
+@app.post("/inbox/{esc_id}/resolve")
+def post_inbox_resolve(esc_id: int, user=Depends(current_user)):
+    if not tools.inbox_resolve(user["id"], esc_id):
+        raise HTTPException(404, "Not found.")
+    return {"ok": True}
+
+
+@app.get("/dashboard")
+def get_dashboard(user=Depends(current_user)):
+    return tools.dashboard(user["id"])
 
 
 @app.post("/new_chat")
@@ -295,6 +346,24 @@ def new_chat(user=Depends(current_user)):
             conn.execute("INSERT INTO chats (user_id, created_at) VALUES (?, ?)", (user["id"], int(time.time())))
             conn.commit()
     return {"ok": True}
+
+
+def answer_question(message, hist, user_id, chat_id=None):
+    """Run the tool-calling agent. If the agent breaks (not a rate limit), fall back to the plain RAG answer."""
+    with lock:
+        if AGENT_MODE:
+            try:
+                result = agent.run(message, hist, user_id, chat_id)
+                hist.append((message, result["reply"]))
+                return result["reply"], result["info"], result["cards"]
+            except Exception as e:
+                low = str(e).lower()
+                if "429" in low or "rate" in low or "limit" in low:
+                    raise
+                traceback.print_exc()
+        reply = rag.ask(message, hist)
+        info = dict(rag.last_stats)
+        return reply, info, info.pop("cards", [])
 
 
 @app.post("/chat")
@@ -316,10 +385,16 @@ def chat(req: ChatRequest, user=Depends(current_user)):
         if hist is None:
             hist = histories[chat_id] = rag_history(conn, chat_id)
 
+    if tools.has_open_handoff(user["id"], chat_id):
+        # a human agent has taken over this chat: store the customer's message for the inbox, no AI answer
+        with closing(db()) as conn:
+            conn.execute("INSERT INTO messages (chat_id, role, text, cards, info, created_at) VALUES (?, 'user', ?, NULL, NULL, ?)",
+                         (chat_id, message, int(time.time())))
+            conn.commit()
+        return {"reply": None, "info": None, "cards": [], "handoff": True}
+
     try:
-        with lock:
-            reply = rag.ask(message, hist)
-            info = dict(rag.last_stats)
+        reply, info, cards = answer_question(message, hist, user["id"], chat_id)
     except Exception as e:
         traceback.print_exc()  # the full error stays in the server terminal
         low = str(e).lower()
@@ -327,7 +402,6 @@ def chat(req: ChatRequest, user=Depends(current_user)):
             raise HTTPException(503, "The AI service is busy or its usage limit was reached. Please try again later.")
         raise HTTPException(500, "Sorry, the assistant could not answer right now. Please try again.")
 
-    cards = info.pop("cards", [])
     del hist[:-20]
     now = int(time.time())
     with closing(db()) as conn:
@@ -340,6 +414,7 @@ def chat(req: ChatRequest, user=Depends(current_user)):
 
 
 init_db()
+tools.init_tables()
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000)
