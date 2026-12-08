@@ -77,6 +77,9 @@ def init_tables():
         for col, ddl in (("email", "TEXT"), ("email_sent", "INTEGER DEFAULT 0"), ("email_sent_at", "INTEGER")):
             if col not in bcols:
                 conn.execute(f"ALTER TABLE bookings ADD COLUMN {col} {ddl}")
+        for table in ("leads", "bookings", "offers", "escalations"):     # which customer account created the row
+            if "customer_id" not in {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN customer_id INTEGER")
         conn.commit()
 
 
@@ -237,8 +240,8 @@ def save_lead(ctx, name, phone=None, email=None, budget_crore=None, society=None
             lead_id, updated = row["id"], True
         else:
             cur = conn.execute("INSERT INTO leads (user_id, name, phone, email, budget_crore, society, bedrooms, "
-                               "timeline_months, notes, score, label, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                               (ctx["user_id"],) + values + (int(time.time()),))
+                               "timeline_months, notes, score, label, created_at, customer_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (ctx["user_id"],) + values + (int(time.time()), ctx.get("customer_id")))
             lead_id, updated = cur.lastrowid, False
         conn.commit()
     return {"lead_id": lead_id, "label": label, "score": score, "updated_existing": updated}
@@ -272,8 +275,9 @@ def book_site_visit(ctx, name, phone, date, slot, property_id=None):
         if s not in free:
             return {"error": "that slot is not available (taken, or less than 24 hours away)", "free_slots": free}
         try:
-            conn.execute("INSERT INTO bookings (user_id, name, phone, visit_date, slot, property_id, created_at) "
-                         "VALUES (?,?,?,?,?,?,?)", (ctx["user_id"], name, phone, day.isoformat(), s, pid, int(time.time())))
+            conn.execute("INSERT INTO bookings (user_id, name, phone, visit_date, slot, property_id, created_at, customer_id) "
+                         "VALUES (?,?,?,?,?,?,?,?)", (ctx["user_id"], name, phone, day.isoformat(), s, pid, int(time.time()),
+                                                      ctx.get("customer_id")))
             conn.commit()
         except sqlite3.IntegrityError:
             return {"error": "that slot was just taken", "free_slots": _free_slots(conn, ctx["user_id"], day)}
@@ -292,8 +296,9 @@ def escalate_to_agent(ctx, reason, name=None, contact=None):
             "((? IS NOT NULL AND chat_id = ?) OR (? IS NOT NULL AND contact = ?) OR reason = ?)",
             (ctx["user_id"], chat_id, chat_id, contact, contact, reason)).fetchone()
         if not dup:
-            conn.execute("INSERT INTO escalations (user_id, reason, name, contact, chat_id, status, created_at) "
-                         "VALUES (?,?,?,?,?,'open',?)", (ctx["user_id"], reason, name, contact, chat_id, int(time.time())))
+            conn.execute("INSERT INTO escalations (user_id, reason, name, contact, chat_id, status, created_at, customer_id) "
+                         "VALUES (?,?,?,?,?,'open',?,?)", (ctx["user_id"], reason, name, contact, chat_id, int(time.time()),
+                                                         ctx.get("customer_id")))
             conn.commit()
     return {"escalated": True, "already_recorded": bool(dup),
             "message": "a human agent has been notified and will reply in this same chat"}
@@ -425,17 +430,18 @@ def negotiate_discount(ctx, price_crore, payment_mode, customer_phone, requested
                   "note": "conditional offer, subject to the final signed agreement"}
         if offered > 0:
             conn.execute("INSERT INTO offers (user_id, chat_id, phone, price_text, offered_percent, discount_text, "
-                         "final_text, conditions, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                         "final_text, conditions, created_at, customer_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
                          (uid, ctx.get("chat_id"), phone, result["price"], offered, result["discount"],
-                          result["price_after_discount"], "; ".join(why), int(time.time())))
+                          result["price_after_discount"], "; ".join(why), int(time.time()), ctx.get("customer_id")))
             conn.commit()
     return result
 
 
-def dashboard(user_id):
+def dashboard(agency_id):
+    """Everything one agency can see: its own leads, visits, offers, hand-overs, customers and conversations."""
     with closing(_db()) as conn:
         def rows(sql):
-            return [dict(r) for r in conn.execute(sql, (user_id,))]
+            return [dict(r) for r in conn.execute(sql, (agency_id,))]
         return {
             "leads": rows("SELECT label, score, name, phone, email, budget_crore, society, bedrooms, timeline_months, notes "
                           "FROM leads WHERE user_id = ? ORDER BY id DESC LIMIT 50"),
@@ -445,6 +451,45 @@ def dashboard(user_id):
             "offers": rows("SELECT phone, price_text, offered_percent, discount_text, final_text, conditions "
                            "FROM offers WHERE user_id = ? ORDER BY id DESC LIMIT 50"),
             "escalations": rows("SELECT reason, name, contact FROM escalations WHERE user_id = ? ORDER BY id DESC LIMIT 50"),
+            "customers": rows("SELECT u.name, u.email, (SELECT COUNT(*) FROM chats c WHERE c.user_id = u.id) AS chats, "
+                              "datetime(u.created_at, 'unixepoch') AS joined_utc FROM users u "
+                              "WHERE u.agency_id = ? AND u.role = 'customer' ORDER BY u.id DESC LIMIT 50"),
+            "conversations": rows("SELECT c.id AS chat_id, u.name AS customer, "
+                                  "(SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id) AS messages, "
+                                  "(SELECT text FROM messages m WHERE m.chat_id = c.id AND m.role = 'user' ORDER BY m.id DESC LIMIT 1) AS last_question, "
+                                  "(SELECT datetime(MAX(created_at), 'unixepoch') FROM messages m WHERE m.chat_id = c.id) AS last_active_utc "
+                                  "FROM chats c JOIN users u ON u.id = c.user_id WHERE c.agency_id = ? AND u.role = 'customer' "
+                                  "AND EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = c.id) ORDER BY last_active_utc DESC LIMIT 50"),
+        }
+
+
+def conversation_thread(agency_id, chat_id):
+    """An agency reads one of ITS customers' conversations (never another agency's)."""
+    with closing(_db()) as conn:
+        chat = conn.execute("SELECT c.id, u.name FROM chats c JOIN users u ON u.id = c.user_id "
+                            "WHERE c.id = ? AND c.agency_id = ? AND u.role = 'customer'", (chat_id, agency_id)).fetchone()
+        if not chat:
+            return None
+        msgs = conn.execute("SELECT id, role, text, datetime(created_at, 'unixepoch') AS at FROM messages "
+                            "WHERE chat_id = ? ORDER BY id LIMIT 300", (chat_id,)).fetchall()
+    return {"customer": chat["name"], "messages": [dict(m) for m in msgs]}
+
+
+def customer_activity(customer_id, agency_id):
+    """A customer sees only their own questions, visits, offers and hand-over requests."""
+    with closing(_db()) as conn:
+        def rows(sql):
+            return [dict(r) for r in conn.execute(sql, (agency_id, customer_id))]
+        return {
+            "bookings": rows("SELECT visit_date, slot, property_id, CASE WHEN email_sent = 1 THEN 'email sent' ELSE '' END "
+                             "AS confirmation FROM bookings WHERE user_id = ? AND customer_id = ? ORDER BY visit_date, slot LIMIT 50"),
+            "offers": rows("SELECT price_text, offered_percent, discount_text, final_text, conditions FROM offers "
+                           "WHERE user_id = ? AND customer_id = ? ORDER BY id DESC LIMIT 50"),
+            "requests": rows("SELECT reason, status FROM escalations WHERE user_id = ? AND customer_id = ? ORDER BY id DESC LIMIT 50"),
+            "questions": [dict(r) for r in conn.execute(
+                "SELECT m.text AS question, datetime(m.created_at, 'unixepoch') AS asked_utc FROM messages m "
+                "JOIN chats c ON c.id = m.chat_id WHERE c.user_id = ? AND m.role = 'user' ORDER BY m.id DESC LIMIT 50",
+                (customer_id,))],
         }
 
 
@@ -474,7 +519,7 @@ def inbox_thread(user_id, esc_id):
         if not esc:
             return None
         rows = conn.execute("SELECT m.id, m.role, m.text FROM messages m JOIN chats c ON c.id = m.chat_id "
-                            "WHERE m.chat_id = ? AND c.user_id = ? ORDER BY m.id DESC LIMIT 200",
+                            "WHERE m.chat_id = ? AND c.agency_id = ? ORDER BY m.id DESC LIMIT 200",
                             (esc["chat_id"], user_id)).fetchall()
     return {"escalation": {k: esc[k] for k in ("id", "reason", "name", "contact", "status")},
             "messages": [dict(r) for r in reversed(rows)]}
@@ -504,12 +549,13 @@ def inbox_resolve(user_id, esc_id):
         return cur.rowcount > 0
 
 
-def chat_updates(user_id, chat_id, after_human_id):
+def chat_updates(user_id, agency_id, chat_id, after_human_id):
+    """New human replies in the caller's own chat, and whether a human is still handling it."""
     with closing(_db()) as conn:
         rows = conn.execute("SELECT m.id, m.text FROM messages m JOIN chats c ON c.id = m.chat_id "
                             "WHERE m.chat_id = ? AND c.user_id = ? AND m.role = 'human' AND m.id > ? ORDER BY m.id LIMIT 50",
                             (chat_id, user_id, after_human_id)).fetchall()
-    return {"messages": [dict(r) for r in rows], "handoff_open": has_open_handoff(user_id, chat_id)}
+    return {"messages": [dict(r) for r in rows], "handoff_open": has_open_handoff(agency_id, chat_id)}
 
 
 # ---------------------------------------------------------------- schemas for function calling

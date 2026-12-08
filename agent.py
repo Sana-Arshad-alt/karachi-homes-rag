@@ -30,9 +30,9 @@ def system_prompt():
     return SYSTEM_PROMPT.format(today=now.strftime("%A %Y-%m-%d %H:%M"), days=days)
 
 
-def run(question, hist, user_id, chat_id=None, max_steps=MAX_STEPS):
+def run(question, hist, user_id, chat_id=None, customer_id=None, max_steps=MAX_STEPS):
     start = time.time()
-    ctx = {"user_id": user_id, "chat_id": chat_id, "cards": []}
+    ctx = {"user_id": user_id, "chat_id": chat_id, "customer_id": customer_id, "cards": []}
     messages = [{"role": "system", "content": system_prompt()}]
     for q, a in hist[-6:]:
         messages += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]

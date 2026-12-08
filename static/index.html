@@ -172,6 +172,13 @@
   .tlabel { font-size: 11px; font-weight: 700; opacity: .7; margin-bottom: 2px; }
   #replyForm { display: flex; gap: 8px; margin-bottom: 10px; }
   #replyForm input { flex: 1; width: auto; }
+  .roles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .role { border: 1px solid var(--line); background: #fff; border-radius: 14px; padding: 10px; font-weight: 600; color: var(--text); }
+  .role small { display: block; font-weight: 400; font-size: 11.5px; color: var(--muted); }
+  .role.active { border-color: var(--brand); background: var(--brand-soft); color: var(--brand-ink); }
+  #authForm select { font: inherit; padding: 12px 16px; border-radius: 999px; border: 1px solid var(--line); background: #fff; color: var(--text); width: 100%; }
+  .badge { font-size: 11.5px; font-weight: 700; padding: 3px 10px; border-radius: 999px; background: var(--lav); color: var(--lav-ink); }
+  .tablewrap { overflow-x: auto; }
   .typing span { display: inline-block; width: 7px; height: 7px; margin: 0 2px; border-radius: 50%;
                  background: var(--muted); animation: blink 1.2s infinite; }
   .typing span:nth-child(2) { animation-delay: .2s; }
@@ -221,14 +228,22 @@
       </div>
     </div>
 
+    <div class="roles" id="roleSwitch">
+      <button type="button" class="role active" data-role="customer">Customer<small>chat, book visits</small></button>
+      <button type="button" class="role" data-role="agency">Agency<small>human agent / staff</small></button>
+    </div>
+
     <div class="tabs">
       <button type="button" class="tab active" id="tabLogin">Log in</button>
       <button type="button" class="tab" id="tabSignup">Sign up</button>
     </div>
 
     <form id="authForm" novalidate>
-      <label id="nameRow" hidden>Full name
+      <label id="nameRow" hidden><span id="nameLabel">Full name</span>
         <input id="nameInput" type="text" autocomplete="name" maxlength="60">
+      </label>
+      <label id="agencyRow" hidden>Choose your agency
+        <select id="agencySelect"></select>
       </label>
       <label>Email
         <input id="emailInput" type="email" autocomplete="email" maxlength="254">
@@ -240,6 +255,7 @@
         <input id="confirmInput" type="password" autocomplete="new-password" maxlength="128">
       </label>
       <div class="hint" id="pwHint" hidden>Use at least 8 characters.</div>
+      <div class="hint" id="privacyNote" hidden>The agency you choose can see your chats and bookings.</div>
       <div class="error" id="authError" role="alert"></div>
       <button class="send" id="authSubmit" type="submit">Log in</button>
     </form>
@@ -262,8 +278,10 @@
     </div>
     <div class="actions">
       <span class="who" id="userLabel"></span>
-      <button class="ghost" id="inboxBtn" type="button">Inbox</button>
-      <button class="ghost" id="dashBtn" type="button">Leads</button>
+      <span class="badge" id="roleBadge"></span>
+      <button class="ghost" id="myBtn" type="button" hidden>My activity</button>
+      <button class="ghost" id="inboxBtn" type="button" hidden>Inbox</button>
+      <button class="ghost" id="dashBtn" type="button" hidden>Dashboard</button>
       <button class="ghost" id="newChat" type="button">New chat</button>
       <button class="ghost" id="logout" type="button">Log out</button>
     </div>
@@ -292,6 +310,20 @@
   <div class="note">Demo project. Property listings are real Zameen.com data (Kaggle, 2023). Company documents (FAQ, plans, policy) are AI-generated demo data.</div>
 </div>
 
+<div class="dash" id="my" hidden>
+  <div class="dash-card">
+    <div class="dash-head"><h3>My activity</h3><button class="ghost" id="myClose" type="button">Close</button></div>
+    <div id="myBody"></div>
+  </div>
+</div>
+
+<div class="dash" id="transcript" hidden>
+  <div class="dash-card">
+    <div class="dash-head"><h3 id="transcriptTitle">Conversation</h3><button class="ghost" id="transcriptClose" type="button">Close</button></div>
+    <div class="thread" id="transcriptBody"></div>
+  </div>
+</div>
+
 <div class="dash" id="inbox" hidden>
   <div class="dash-card">
     <div class="dash-head"><h3>Agent inbox</h3><button class="ghost" id="inboxClose" type="button">Close</button></div>
@@ -314,7 +346,7 @@
 
 <div class="dash" id="dash" hidden>
   <div class="dash-card">
-    <div class="dash-head"><h3>Leads, site visits and hand-overs</h3><button class="ghost" id="dashClose" type="button">Close</button></div>
+    <div class="dash-head"><h3>Agency dashboard</h3><button class="ghost" id="dashClose" type="button">Close</button></div>
     <div id="dashBody"></div>
   </div>
 </div>
@@ -363,24 +395,46 @@ async function api(path, method = "GET", body) {
   }
 }
 
-/* ---------------- login / sign up ---------------- */
+/* ---------------- login / sign up (Customer or Agency) ---------------- */
 let mode = "login";
+let role = "customer";
 
-function setMode(m) {
-  mode = m;
-  $("tabLogin").classList.toggle("active", m === "login");
-  $("tabSignup").classList.toggle("active", m === "signup");
-  $("nameRow").hidden = m === "login";
-  $("confirmRow").hidden = m === "login";
-  $("pwHint").hidden = m === "login";
-  passwordInput.autocomplete = m === "login" ? "current-password" : "new-password";
-  authSubmit.textContent = m === "login" ? "Log in" : "Create account";
-  authError.textContent = "";
+async function loadAgencies() {
+  const sel = $("agencySelect");
+  const r = await api("/agencies");
+  sel.innerHTML = "";
+  const list = (r.ok && r.data.agencies) || [];
+  if (!list.length) {
+    const o = el("option", null, "No agency has signed up yet");
+    o.value = "";
+    sel.appendChild(o);
+    return;
+  }
+  list.forEach(a => { const o = el("option", null, a.name); o.value = String(a.id); sel.appendChild(o); });
 }
 
+function refreshAuthUi() {
+  const signup = mode === "signup", customer = role === "customer";
+  $("tabLogin").classList.toggle("active", !signup);
+  $("tabSignup").classList.toggle("active", signup);
+  document.querySelectorAll(".role").forEach(b => b.classList.toggle("active", b.dataset.role === role));
+  $("nameRow").hidden = !signup;
+  $("nameLabel").textContent = customer ? "Full name" : "Agency name";
+  $("agencyRow").hidden = !(signup && customer);
+  $("confirmRow").hidden = !signup;
+  $("pwHint").hidden = !signup;
+  $("privacyNote").hidden = !(signup && customer);
+  passwordInput.autocomplete = signup ? "new-password" : "current-password";
+  authSubmit.textContent = signup ? "Create account" : "Log in";
+  authError.textContent = "";
+  if (signup && customer) loadAgencies();
+}
+
+function setMode(m) { mode = m; refreshAuthUi(); }
+function setRole(r) { role = r; refreshAuthUi(); }
+
 function showAuth(message) {
-  $("dash").hidden = true;
-  $("inbox").hidden = true;
+  ["dash", "inbox", "my", "transcript"].forEach(id => { $(id).hidden = true; });
   stopSpeaking();
   stopListening();
   chatView.hidden = true;
@@ -393,20 +447,26 @@ function showAuth(message) {
 
 $("tabLogin").addEventListener("click", () => setMode("login"));
 $("tabSignup").addEventListener("click", () => setMode("signup"));
+document.querySelectorAll(".role").forEach(b => b.addEventListener("click", () => setRole(b.dataset.role)));
 
 authForm.addEventListener("submit", async e => {
   e.preventDefault();
   authError.textContent = "";
   const email = emailInput.value.trim();
   const password = passwordInput.value;
-  const body = { email, password };
+  const body = { email, password, role };
 
   if (!email || !password) { authError.textContent = "Please fill in all the fields."; return; }
   if (mode === "signup") {
     const name = nameInput.value.trim();
-    if (!name) { authError.textContent = "Please enter your name."; return; }
+    if (!name) { authError.textContent = role === "customer" ? "Please enter your name." : "Please enter the agency name."; return; }
     if (password.length < 8) { authError.textContent = "Password must be at least 8 characters."; return; }
     if (password !== confirmInput.value) { authError.textContent = "Passwords do not match."; return; }
+    if (role === "customer") {
+      const id = Number($("agencySelect").value);
+      if (!id) { authError.textContent = "Please choose an agency."; return; }
+      body.agency_id = id;
+    }
     body.name = name;
   }
 
@@ -548,6 +608,11 @@ async function enterChat(user) {
   authView.hidden = true;
   chatView.hidden = false;
   $("userLabel").textContent = user.name;
+  const isAgency = user.role === "agency";
+  $("roleBadge").textContent = isAgency ? "Agency" : "Customer" + (user.agency_name ? " of " + user.agency_name : "");
+  $("inboxBtn").hidden = !isAgency;
+  $("dashBtn").hidden = !isAgency;
+  $("myBtn").hidden = isAgency;
   lastHumanId = 0; wasHandoff = false;
   chat.innerHTML = "";
   const r = await api("/history");
@@ -707,36 +772,88 @@ if (!SR) {
 }
 if (!("speechSynthesis" in window)) $("speakLabel").hidden = true;
 
-/* ---------------- dashboard (this agency's own data) ---------------- */
-async function openDash() {
-  const r = await api("/dashboard");
-  if (r.status === 401) { showAuth("Your session has expired. Please log in again."); return; }
-  const body = $("dashBody");
+/* ---------------- dashboards: the agency sees its data, a customer sees only their own ---------------- */
+function renderSections(body, sections) {
   body.innerHTML = "";
-  const sections = [
-    ["Leads", r.data.leads || [], ["label", "name", "phone", "email", "budget_crore", "society", "bedrooms", "timeline_months"]],
-    ["Site visits", r.data.bookings || [], ["visit_date", "slot", "name", "phone", "property_id", "confirmation"]],
-    ["Discount offers", r.data.offers || [], ["phone", "price_text", "offered_percent", "discount_text", "final_text", "conditions"]],
-    ["Needs a human agent", r.data.escalations || [], ["reason", "name", "contact"]]
-  ];
-  sections.forEach(([title, rows, cols]) => {
+  sections.forEach(([title, rows, cols, action]) => {
     body.appendChild(el("h4", null, title + " (" + rows.length + ")"));
     if (!rows.length) { body.appendChild(el("div", "empty", "Nothing here yet.")); return; }
+    const wrap = el("div", "tablewrap");
     const table = document.createElement("table");
     const head = document.createElement("tr");
     cols.forEach(c => head.appendChild(el("th", null, c.replace(/_/g, " "))));
+    if (action) head.appendChild(el("th", null, ""));
     table.appendChild(head);
     rows.forEach(row => {
       const tr = document.createElement("tr");
       cols.forEach(c => tr.appendChild(el("td", null, row[c] == null ? "" : String(row[c]))));
+      if (action) {
+        const td = document.createElement("td");
+        const b = el("button", "ghost", action.label);
+        b.type = "button";
+        b.onclick = () => action.run(row);
+        td.appendChild(b);
+        tr.appendChild(td);
+      }
       table.appendChild(tr);
     });
-    body.appendChild(table);
+    wrap.appendChild(table);
+    body.appendChild(wrap);
   });
+}
+
+async function openDash() {
+  const r = await api("/dashboard");
+  if (r.status === 401) { showAuth("Your session has expired. Please log in again."); return; }
+  if (!r.ok) return;
+  const d = r.data;
+  renderSections($("dashBody"), [
+    ["Leads", d.leads || [], ["label", "name", "phone", "email", "budget_crore", "society", "bedrooms", "timeline_months"]],
+    ["Site visits", d.bookings || [], ["visit_date", "slot", "name", "phone", "property_id", "confirmation"]],
+    ["Discount offers", d.offers || [], ["phone", "price_text", "offered_percent", "discount_text", "final_text", "conditions"]],
+    ["Needs a human agent", d.escalations || [], ["reason", "name", "contact"]],
+    ["Customers", d.customers || [], ["name", "email", "chats", "joined_utc"]],
+    ["Customer conversations", d.conversations || [], ["customer", "messages", "last_question", "last_active_utc"],
+      { label: "View", run: row => openTranscript(row.chat_id) }]
+  ]);
   $("dash").hidden = false;
 }
+
+async function openTranscript(chatId) {
+  const r = await api("/conversations/" + chatId);
+  if (!r.ok) return;
+  $("transcriptTitle").textContent = "Conversation with " + r.data.customer;
+  const box = $("transcriptBody");
+  box.innerHTML = "";
+  const labels = { user: "Customer", bot: "Assistant", human: "Agent" };
+  r.data.messages.forEach(m => {
+    const d = el("div", "tmsg " + m.role);
+    d.appendChild(el("div", "tlabel", (labels[m.role] || m.role) + "  " + m.at + " UTC"));
+    d.appendChild(document.createTextNode(m.text));
+    box.appendChild(d);
+  });
+  $("transcript").hidden = false;
+}
+
+async function openMy() {
+  const r = await api("/my/activity");
+  if (r.status === 401) { showAuth("Your session has expired. Please log in again."); return; }
+  if (!r.ok) return;
+  const d = r.data;
+  renderSections($("myBody"), [
+    ["My site visits", d.bookings || [], ["visit_date", "slot", "property_id", "confirmation"]],
+    ["My discount offers", d.offers || [], ["price_text", "offered_percent", "discount_text", "final_text", "conditions"]],
+    ["My requests to the human agent", d.requests || [], ["reason", "status"]],
+    ["My questions", d.questions || [], ["question", "asked_utc"]]
+  ]);
+  $("my").hidden = false;
+}
+
 $("dashBtn").addEventListener("click", openDash);
 $("dashClose").addEventListener("click", () => { $("dash").hidden = true; });
+$("myBtn").addEventListener("click", openMy);
+$("myClose").addEventListener("click", () => { $("my").hidden = true; });
+$("transcriptClose").addEventListener("click", () => { $("transcript").hidden = true; });
 
 /* ---------------- human hand-over: customer side (polling) and agent inbox ---------------- */
 let lastHumanId = 0, wasHandoff = false, polling = false;

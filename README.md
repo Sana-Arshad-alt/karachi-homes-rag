@@ -31,6 +31,15 @@ escalate_to_agent	Hands discounts, negotiation, legal and tax questions to a hum
 
 The logged-in account is the agency. Leads, bookings and hand-overs are stored per agency, the account id is added by the server (the LLM cannot choose it), and the "Leads" button shows only that agency's data. Set AGENT_MODE=0 to switch back to plain RAG answers.
 
+Accounts and roles
+
+There are two kinds of accounts, chosen on the login and sign-up page:
+
+Agency (human agent / staff): sees everything of its own agency: leads, site visits, discount offers, hand-over inbox, its customers and the full transcripts of their conversations.
+Customer: signs up for one agency and sees only their own chats, site visits, discount offers and hand-over requests ("My activity"). The agency can see a customer's chats and bookings; the sign-up form says so.
+
+Every query is scoped on the server by the account's agency or customer id (never taken from the LLM or the browser), and agency-only pages return 403 to customers. Listings and the knowledge documents are still shared between agencies; per-agency uploads are the next step.
+
 E-mail setup (Gmail)
 Turn on 2-Step Verification for the Gmail account, then create an App Password (Google Account, Security, App passwords).
 Put GMAIL_ADDRESS and GMAIL_APP_PASSWORD in .env (see .env.example). Without them the booking still works and the agent says the email could not be sent.

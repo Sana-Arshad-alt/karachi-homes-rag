@@ -54,6 +54,8 @@ def init_db():
             name TEXT NOT NULL,
             email TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'agency',
+            agency_id INTEGER,
             created_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS sessions (
@@ -64,6 +66,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS chats (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            agency_id INTEGER,
             created_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS messages (
@@ -76,6 +79,14 @@ def init_db():
             created_at INTEGER NOT NULL
         );
         """)
+        ucols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}   # upgrade older databases
+        if "role" not in ucols:
+            conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'agency'")
+        if "agency_id" not in ucols:
+            conn.execute("ALTER TABLE users ADD COLUMN agency_id INTEGER")
+        if "agency_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(chats)")}:
+            conn.execute("ALTER TABLE chats ADD COLUMN agency_id INTEGER")
+        conn.execute("UPDATE chats SET agency_id = user_id WHERE agency_id IS NULL")
         conn.commit()
 
 
@@ -120,13 +131,35 @@ def current_user(request: Request):
         raise HTTPException(401, "Please log in.")
     with closing(db()) as conn:
         row = conn.execute(
-            "SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id "
+            "SELECT u.id, u.name, u.email, u.role, u.agency_id, a.name AS agency_name FROM sessions s "
+            "JOIN users u ON u.id = s.user_id LEFT JOIN users a ON a.id = u.agency_id "
             "WHERE s.token_hash = ? AND s.expires_at > ?",
             (token_hash(token), int(time.time())),
         ).fetchone()
     if not row:
         raise HTTPException(401, "Your session has expired. Please log in again.")
     return dict(row)
+
+
+def agency_only(user=Depends(current_user)):
+    if user["role"] != "agency":
+        raise HTTPException(403, "This page is only for agency accounts.")
+    return user
+
+
+def customer_only(user=Depends(current_user)):
+    if user["role"] != "customer":
+        raise HTTPException(403, "This page is only for customer accounts.")
+    return user
+
+
+def owner_id(user):
+    """The agency whose data this account works with: a customer's agency, or the agency itself."""
+    return user["agency_id"] if user["role"] == "customer" else user["id"]
+
+
+def user_payload(u):
+    return {"name": u["name"], "email": u["email"], "role": u["role"], "agency_name": u.get("agency_name")}
 
 
 # ---------------------------------------------------------------- rate limiting
@@ -147,11 +180,12 @@ def client_ip(request):
 
 
 # ---------------------------------------------------------------- chats
-def latest_chat_id(conn, user_id):
+def latest_chat_id(conn, user_id, agency_id):
     row = conn.execute("SELECT id FROM chats WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user_id,)).fetchone()
     if row:
         return row["id"]
-    cur = conn.execute("INSERT INTO chats (user_id, created_at) VALUES (?, ?)", (user_id, int(time.time())))
+    cur = conn.execute("INSERT INTO chats (user_id, agency_id, created_at) VALUES (?, ?, ?)",
+                       (user_id, agency_id, int(time.time())))
     conn.commit()
     return cur.lastrowid
 
@@ -199,11 +233,14 @@ class SignupRequest(BaseModel):
     name: str
     email: str
     password: str
+    role: str = "agency"             # "agency" (human agent / staff) or "customer"
+    agency_id: int | None = None     # customers choose the agency they chat with
 
 
 class LoginRequest(BaseModel):
     email: str
     password: str
+    role: str | None = None          # the option chosen on the login page
 
 
 class ChatRequest(BaseModel):
@@ -216,6 +253,13 @@ def home():
     return FileResponse(BASE / "static" / "index.html")
 
 
+@app.get("/agencies")
+def list_agencies():
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT id, name FROM users WHERE role = 'agency' ORDER BY name LIMIT 200").fetchall()
+    return {"agencies": [dict(r) for r in rows]}
+
+
 @app.post("/signup")
 def signup(req: SignupRequest, request: Request, response: Response):
     ip_key = f"signup:{client_ip(request)}"
@@ -225,8 +269,10 @@ def signup(req: SignupRequest, request: Request, response: Response):
 
     name = " ".join(req.name.split())
     email = req.email.strip().lower()
+    if req.role not in ("agency", "customer"):
+        raise HTTPException(400, "Please choose Customer or Agency.")
     if not 1 <= len(name) <= 60:
-        raise HTTPException(400, "Please enter your name (up to 60 characters).")
+        raise HTTPException(400, "Please enter a name (up to 60 characters).")
     if len(email) > 254 or not EMAIL_RE.match(email):
         raise HTTPException(400, "Please enter a valid email address.")
     if not 8 <= len(req.password) <= 128:
@@ -234,14 +280,20 @@ def signup(req: SignupRequest, request: Request, response: Response):
 
     pw_hash = hash_password(req.password)
     with closing(db()) as conn:
+        agency_id = agency_name = None
+        if req.role == "customer":
+            ag = conn.execute("SELECT id, name FROM users WHERE id = ? AND role = 'agency'", (req.agency_id,)).fetchone() if req.agency_id else None
+            if not ag:
+                raise HTTPException(400, "Please choose a valid agency.")
+            agency_id, agency_name = ag["id"], ag["name"]
         try:
-            cur = conn.execute("INSERT INTO users (name, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
-                               (name, email, pw_hash, int(time.time())))
+            cur = conn.execute("INSERT INTO users (name, email, password_hash, role, agency_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                               (name, email, pw_hash, req.role, agency_id, int(time.time())))
         except sqlite3.IntegrityError:
             raise HTTPException(409, "This email is already registered. Please log in.")
         conn.commit()
         start_session(conn, cur.lastrowid, response)
-    return {"user": {"name": name, "email": email}}
+    return {"user": {"name": name, "email": email, "role": req.role, "agency_name": agency_name}}
 
 
 @app.post("/login")
@@ -252,15 +304,18 @@ def login(req: LoginRequest, request: Request, response: Response):
         raise HTTPException(429, "Too many failed attempts. Please try again in 10 minutes.")
 
     with closing(db()) as conn:
-        row = conn.execute("SELECT id, name, email, password_hash FROM users WHERE email = ?", (email,)).fetchone()
+        row = conn.execute("SELECT u.id, u.name, u.email, u.role, u.password_hash, a.name AS agency_name FROM users u "
+                           "LEFT JOIN users a ON a.id = u.agency_id WHERE u.email = ?", (email,)).fetchone()
         ok = verify_password(req.password[:128], row["password_hash"] if row else DUMMY_HASH)
         if not row or not ok:
             record(key)
             raise HTTPException(401, "Invalid email or password.")
+        if req.role and req.role != row["role"]:
+            raise HTTPException(403, f"This is a {row['role']} account. Choose '{row['role'].title()}' above and log in again.")
         attempts.pop(key, None)
         conn.execute("DELETE FROM sessions WHERE expires_at < ?", (int(time.time()),))
         start_session(conn, row["id"], response)
-    return {"user": {"name": row["name"], "email": row["email"]}}
+    return {"user": {"name": row["name"], "email": row["email"], "role": row["role"], "agency_name": row["agency_name"]}}
 
 
 @app.post("/logout")
@@ -276,13 +331,13 @@ def logout(request: Request, response: Response):
 
 @app.get("/me")
 def me(user=Depends(current_user)):
-    return {"user": {"name": user["name"], "email": user["email"]}}
+    return {"user": user_payload(user)}
 
 
 @app.get("/history")
 def get_history(user=Depends(current_user)):
     with closing(db()) as conn:
-        chat_id = latest_chat_id(conn, user["id"])
+        chat_id = latest_chat_id(conn, user["id"], owner_id(user))
         rows = conn.execute("SELECT id, role, text, cards, info FROM messages WHERE chat_id = ? ORDER BY id",
                             (chat_id,)).fetchall()
     return {"messages": [
@@ -300,17 +355,17 @@ class ReplyRequest(BaseModel):
 @app.get("/updates")
 def updates(after: int = 0, user=Depends(current_user)):
     with closing(db()) as conn:
-        chat_id = latest_chat_id(conn, user["id"])
-    return tools.chat_updates(user["id"], chat_id, after)
+        chat_id = latest_chat_id(conn, user["id"], owner_id(user))
+    return tools.chat_updates(user["id"], owner_id(user), chat_id, after)
 
 
 @app.get("/inbox")
-def get_inbox(user=Depends(current_user)):
+def get_inbox(user=Depends(agency_only)):
     return {"items": tools.inbox_list(user["id"])}
 
 
 @app.get("/inbox/{esc_id}")
-def get_inbox_thread(esc_id: int, user=Depends(current_user)):
+def get_inbox_thread(esc_id: int, user=Depends(agency_only)):
     data = tools.inbox_thread(user["id"], esc_id)
     if not data:
         raise HTTPException(404, "Not found.")
@@ -318,7 +373,7 @@ def get_inbox_thread(esc_id: int, user=Depends(current_user)):
 
 
 @app.post("/inbox/{esc_id}/reply")
-def post_inbox_reply(esc_id: int, req: ReplyRequest, user=Depends(current_user)):
+def post_inbox_reply(esc_id: int, req: ReplyRequest, user=Depends(agency_only)):
     result = tools.inbox_reply(user["id"], esc_id, req.text)
     if "error" in result:
         raise HTTPException(404 if result["error"] == "not found" else 400, result["error"])
@@ -326,34 +381,48 @@ def post_inbox_reply(esc_id: int, req: ReplyRequest, user=Depends(current_user))
 
 
 @app.post("/inbox/{esc_id}/resolve")
-def post_inbox_resolve(esc_id: int, user=Depends(current_user)):
+def post_inbox_resolve(esc_id: int, user=Depends(agency_only)):
     if not tools.inbox_resolve(user["id"], esc_id):
         raise HTTPException(404, "Not found.")
     return {"ok": True}
 
 
+@app.get("/conversations/{chat_id}")
+def get_conversation(chat_id: int, user=Depends(agency_only)):
+    data = tools.conversation_thread(user["id"], chat_id)
+    if not data:
+        raise HTTPException(404, "Not found.")
+    return data
+
+
+@app.get("/my/activity")
+def my_activity(user=Depends(customer_only)):
+    return tools.customer_activity(user["id"], user["agency_id"])
+
+
 @app.get("/dashboard")
-def get_dashboard(user=Depends(current_user)):
+def get_dashboard(user=Depends(agency_only)):
     return tools.dashboard(user["id"])
 
 
 @app.post("/new_chat")
 def new_chat(user=Depends(current_user)):
     with closing(db()) as conn:
-        chat_id = latest_chat_id(conn, user["id"])
+        chat_id = latest_chat_id(conn, user["id"], owner_id(user))
         count = conn.execute("SELECT COUNT(*) FROM messages WHERE chat_id = ?", (chat_id,)).fetchone()[0]
         if count:  # an empty chat is reused instead of creating another one
-            conn.execute("INSERT INTO chats (user_id, created_at) VALUES (?, ?)", (user["id"], int(time.time())))
+            conn.execute("INSERT INTO chats (user_id, agency_id, created_at) VALUES (?, ?, ?)",
+                         (user["id"], owner_id(user), int(time.time())))
             conn.commit()
     return {"ok": True}
 
 
-def answer_question(message, hist, user_id, chat_id=None):
+def answer_question(message, hist, user_id, chat_id=None, customer_id=None):
     """Run the tool-calling agent. If the agent breaks (not a rate limit), fall back to the plain RAG answer."""
     with lock:
         if AGENT_MODE:
             try:
-                result = agent.run(message, hist, user_id, chat_id)
+                result = agent.run(message, hist, user_id, chat_id, customer_id)
                 hist.append((message, result["reply"]))
                 return result["reply"], result["info"], result["cards"]
             except Exception as e:
@@ -380,12 +449,12 @@ def chat(req: ChatRequest, user=Depends(current_user)):
     record(rate_key)
 
     with closing(db()) as conn:
-        chat_id = latest_chat_id(conn, user["id"])
+        chat_id = latest_chat_id(conn, user["id"], owner_id(user))
         hist = histories.get(chat_id)
         if hist is None:
             hist = histories[chat_id] = rag_history(conn, chat_id)
 
-    if tools.has_open_handoff(user["id"], chat_id):
+    if tools.has_open_handoff(owner_id(user), chat_id):
         # a human agent has taken over this chat: store the customer's message for the inbox, no AI answer
         with closing(db()) as conn:
             conn.execute("INSERT INTO messages (chat_id, role, text, cards, info, created_at) VALUES (?, 'user', ?, NULL, NULL, ?)",
@@ -394,7 +463,8 @@ def chat(req: ChatRequest, user=Depends(current_user)):
         return {"reply": None, "info": None, "cards": [], "handoff": True}
 
     try:
-        reply, info, cards = answer_question(message, hist, user["id"], chat_id)
+        reply, info, cards = answer_question(message, hist, owner_id(user), chat_id,
+                                                user["id"] if user["role"] == "customer" else None)
     except Exception as e:
         traceback.print_exc()  # the full error stays in the server terminal
         low = str(e).lower()
