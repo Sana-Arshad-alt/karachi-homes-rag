@@ -148,7 +148,8 @@ def start_session(conn, user_id, response):
                  (token_hash(token), user_id, expires))
     conn.commit()
     # add secure=True when the site is served over HTTPS
-    response.set_cookie(COOKIE, token, max_age=SESSION_DAYS * 86400, httponly=True, samesite="lax")
+    response.set_cookie(COOKIE, token, max_age=SESSION_DAYS * 86400, httponly=True, samesite="lax",
+                        secure=os.getenv("COOKIE_SECURE") == "1")   # COOKIE_SECURE=1 on the HTTPS live site
 
 
 def current_user(request: Request):
@@ -541,4 +542,5 @@ init_db()
 tools.init_tables()
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    # on a host like Render the PORT variable is set and the app must listen on all interfaces
+    uvicorn.run(app, host="0.0.0.0" if os.getenv("PORT") else "127.0.0.1", port=int(os.getenv("PORT", "8000")))
