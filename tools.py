@@ -28,6 +28,23 @@ CASH_DISCOUNT, VISIT_DISCOUNT, HOT_DISCOUNT = 3.0, 1.0, 1.0
 MAX_AUTO_DISCOUNT = float(os.getenv("MAX_AUTO_DISCOUNT", "5"))
 MAX_EMAILS_PER_DAY = int(os.getenv("MAX_EMAILS_PER_DAY", "30"))   # per agency, protects against abuse
 
+# the 4 fixed agencies: name -> words that identify their area in the listing "society" names
+AGENCY_AREAS = {
+    "DHA": ["DHA", "Defence"],
+    "Bahria Town": ["Bahria"],
+    "Gulshan-e-Iqbal": ["Gulshan"],
+    "Malir": ["Malir"],
+}
+
+
+def agency_societies(agency_name):
+    """Society names (as stored in the listings) that this agency may show. [] = unknown agency, nothing allowed."""
+    keys = AGENCY_AREAS.get(agency_name)
+    if not keys:
+        return []
+    return [s for s in rag.VALID_SOCIETIES
+            if any(re.search(r"\b" + re.escape(k) + r"\b", s, re.I) for k in keys)]
+
 
 # ---------------------------------------------------------------- database
 def _db():
@@ -68,6 +85,8 @@ def init_tables():
             discount_text TEXT, final_text TEXT, conditions TEXT, created_at INTEGER
         );
         """)
+        conn.execute("CREATE TABLE IF NOT EXISTS preferences (customer_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, "
+                     "user_id INTEGER NOT NULL, budget_crore REAL, bedrooms INTEGER, property_type TEXT, size_sqyd REAL, updated_at INTEGER)")
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(escalations)")}   # upgrade older databases
         if "chat_id" not in cols:
             conn.execute("ALTER TABLE escalations ADD COLUMN chat_id INTEGER")
@@ -173,10 +192,21 @@ def search_properties(ctx, society=None, type=None, bedrooms=None, max_price_cro
         f["max_price_crore"] = _num(max_price_crore)
     if _num(min_price_crore) is not None:
         f["min_price_crore"] = _num(min_price_crore)
+    allowed = ctx.get("societies")   # set by the server from the agency, never by the LLM; None = no limit
+    if allowed is not None:
+        if not allowed:
+            return {"count": 0, "error": "this agency has no listings"}
+        if society and society not in allowed:
+            return {"count": 0, "note": "this agency only covers " + ", ".join(allowed)
+                    + "; other areas are handled by other Karachi Homes agencies"}
     text = _text(query, 200) or " ".join(filter(None, [
         type, f"in {society}" if society else None,
         f"{f['bedrooms']} bedrooms" if "bedrooms" in f else None])) or "property in Karachi"
-    res = rag.properties.query(query_texts=[text], n_results=rag.N_PROPERTIES, where=rag.build_where(f))
+    where = rag.build_where(f)
+    if allowed is not None and not society:   # no area asked: still stay inside this agency's area
+        area = {"society": {"$in": allowed}}
+        where = {"$and": [where, area]} if where else area
+    res = rag.properties.query(query_texts=[text], n_results=rag.N_PROPERTIES, where=where)
     docs, metas, ids = res["documents"][0], res["metadatas"][0], res["ids"][0]
     cards = rag.make_cards(docs, metas)
     for card, pid in zip(cards, ids):
@@ -187,6 +217,164 @@ def search_properties(ctx, society=None, type=None, bedrooms=None, max_price_cro
             "properties": [{"id": c["id"], "area": c["area"], "society": c["society"], "type": c["type"],
                             "size_sqyd": c["size_sqyd"], "bedrooms": c["bedrooms"], "baths": c["baths"],
                             "price": "Rs " + c["price_text"]} for c in cards]}
+
+
+
+# ---------------------------------------------------------------- preferences and recommendations
+# score weights (out of 100). Only the preferences the customer gave are counted, then scaled to 100.
+W_BUDGET, W_BEDROOMS, W_TYPE, W_SIZE = 40, 25, 20, 15
+MIN_MATCH = 40          # percent: weaker matches are not recommended
+MAX_OVER_BUDGET = 1.25  # listings more than 25% above the budget are never recommended
+
+
+def _price_crore(text):
+    """'1.7 Crore' -> 1.7, '85 Lakh' -> 0.85, '25000000' -> 2.5. None when it cannot be read."""
+    s = str(text or "").lower().replace(",", "")
+    m = re.search(r"(\d+(?:\.\d+)?)", s)
+    if not m:
+        return None
+    n = float(m.group(1))
+    if "arab" in s:
+        return n * 100
+    if "crore" in s or re.search(r"\bcr\b", s):
+        return n
+    if "lakh" in s or "lac" in s:
+        return n / 100
+    return n / 1e7 if n >= 100000 else None
+
+
+def get_preferences(customer_id):
+    with closing(_db()) as conn:
+        row = conn.execute("SELECT budget_crore, bedrooms, property_type, size_sqyd FROM preferences WHERE customer_id = ?",
+                           (customer_id,)).fetchone()
+    return {k: v for k, v in dict(row).items() if v is not None} if row else {}
+
+
+def save_preferences(ctx, budget_crore=None, bedrooms=None, property_type=None, size_sqyd=None):
+    """Remember what this customer wants. New values replace old ones, missing values are kept."""
+    cid = ctx.get("customer_id")
+    if not cid:
+        return {"error": "preferences are only saved for customer accounts"}
+    budget, beds, size = _num(budget_crore), _int(bedrooms), _num(size_sqyd)
+    ptype = property_type if property_type in rag.VALID_TYPES else None
+    if budget is not None and not 0.01 <= budget <= 1000:
+        budget = None
+    if beds is not None and not 0 <= beds <= 20:
+        beds = None
+    if size is not None and not 10 <= size <= 100000:
+        size = None
+    if budget is None and beds is None and ptype is None and size is None:
+        return {"error": "give at least one of budget_crore, bedrooms, property_type, size_sqyd"}
+    with closing(_db()) as conn:
+        conn.execute("INSERT INTO preferences (customer_id, user_id, budget_crore, bedrooms, property_type, size_sqyd, updated_at) "
+                     "VALUES (?,?,?,?,?,?,?) ON CONFLICT(customer_id) DO UPDATE SET "
+                     "budget_crore = COALESCE(excluded.budget_crore, budget_crore), bedrooms = COALESCE(excluded.bedrooms, bedrooms), "
+                     "property_type = COALESCE(excluded.property_type, property_type), size_sqyd = COALESCE(excluded.size_sqyd, size_sqyd), "
+                     "updated_at = excluded.updated_at",
+                     (cid, ctx["user_id"], budget, beds, ptype, size, int(time.time())))
+        conn.commit()
+    return {"saved": True, "preferences": get_preferences(cid)}
+
+
+def score_property(card, prefs):
+    """Rule-based match of one listing against the preferences. Returns (percent, reasons) or None if it must be skipped."""
+    got, possible, reasons = 0, 0, []
+    price = _price_crore(card.get("price_text"))
+    budget = prefs.get("budget_crore")
+    if budget:
+        possible += W_BUDGET
+        if price is not None:
+            if price > budget * MAX_OVER_BUDGET:
+                return None
+            if price <= budget:
+                got += W_BUDGET
+                reasons.append("within your budget")
+            elif price <= budget * 1.1:
+                got += W_BUDGET // 2
+                reasons.append("slightly above your budget")
+    want_beds, beds = prefs.get("bedrooms"), _int(card.get("bedrooms"))
+    if want_beds is not None and prefs.get("property_type") != "Plot":
+        possible += W_BEDROOMS
+        if beds == want_beds:
+            got += W_BEDROOMS
+            reasons.append(f"{beds} bedrooms as wanted")
+        elif beds is not None and abs(beds - want_beds) == 1:
+            got += W_BEDROOMS // 2
+            reasons.append(f"{beds} bedrooms (you wanted {want_beds})")
+    if prefs.get("property_type"):
+        possible += W_TYPE
+        if card.get("type") == prefs["property_type"]:
+            got += W_TYPE
+            reasons.append(f"a {card.get('type')} as wanted")
+    want_size, size = prefs.get("size_sqyd"), _num(card.get("size_sqyd"))
+    if want_size:
+        possible += W_SIZE
+        if size and abs(size - want_size) <= want_size * 0.2:
+            got += W_SIZE
+            reasons.append(f"size {size:g} sq yd is close to {want_size:g}")
+    if not possible:
+        return None
+    return round(got * 100 / possible), reasons
+
+
+def recommend_properties(ctx):
+    """Top listings for the saved preferences, limited to this agency's area."""
+    cid = ctx.get("customer_id")
+    prefs = get_preferences(cid) if cid else {}
+    if len([k for k in prefs if k in ("budget_crore", "bedrooms", "property_type", "size_sqyd")]) < 2:
+        return {"error": "need at least 2 preferences (budget, bedrooms, property type or size): ask the customer, then call save_preferences",
+                "preferences": prefs}
+    allowed = ctx.get("societies")
+    if allowed is not None and not allowed:
+        return {"count": 0, "error": "this agency has no listings"}
+    f = {}
+    if prefs.get("property_type") in rag.VALID_TYPES:
+        f["type"] = prefs["property_type"]
+    where = rag.build_where(f)
+    if allowed is not None:
+        area = {"society": {"$in": allowed}}
+        where = {"$and": [where, area]} if where else area
+    text = " ".join(filter(None, [prefs.get("property_type"), f"{prefs['bedrooms']} bedrooms" if "bedrooms" in prefs else None,
+                                  "property in Karachi"]))
+    res = rag.properties.query(query_texts=[text], n_results=60, where=where)   # a wide pool, then our own scoring
+    docs, metas, ids = res["documents"][0], res["metadatas"][0], res["ids"][0]
+    cards = rag.make_cards(docs, metas)
+    scored = []
+    for card, pid in zip(cards, ids):
+        card["id"] = pid
+        s = score_property(card, prefs)
+        if s and s[0] >= MIN_MATCH:
+            card["match"], card["why"] = s[0], ", ".join(s[1]) or "partial match"
+            scored.append(card)
+    scored.sort(key=lambda c: -c["match"])
+    top = scored[:5]
+    if top:
+        ctx["cards"] = top
+    return {"count": len(top), "preferences": prefs, "note": "shown to the user as cards with a match percent and the reason",
+            "properties": [{"id": c["id"], "area": c.get("area"), "price": "Rs " + str(c.get("price_text")), "match_percent": c["match"],
+                            "why": c["why"]} for c in top]}
+
+
+def browse_properties(societies, type=None, bedrooms=None, max_price_crore=None, n=6):
+    """Plain database search for the website search bar (no AI). Always limited to the agency's societies."""
+    if not societies:
+        return []
+    f = {}
+    if type in rag.VALID_TYPES:
+        f["type"] = type
+    if _int(bedrooms) is not None:
+        f["bedrooms"] = _int(bedrooms)
+    if _num(max_price_crore) is not None:
+        f["max_price_crore"] = _num(max_price_crore)
+    where = rag.build_where(f)
+    area = {"society": {"$in": list(societies)}}
+    where = {"$and": [where, area]} if where else area
+    text = " ".join(filter(None, [type, f"{f['bedrooms']} bedrooms" if "bedrooms" in f else None, "property in Karachi"]))
+    res = rag.properties.query(query_texts=[text], n_results=max(1, min(int(n), 12)), where=where)
+    cards = rag.make_cards(res["documents"][0], res["metadatas"][0])
+    for card, pid in zip(cards, res["ids"][0]):
+        card["id"] = pid
+    return cards
 
 
 def search_knowledge(ctx, question):
@@ -463,6 +651,53 @@ def dashboard(agency_id):
         }
 
 
+def customer_list(agency_id):
+    """The agency's customers, newest activity first, with a flag when a human is needed."""
+    with closing(_db()) as conn:
+        rows = conn.execute(
+            "SELECT u.id, u.name, u.email, "
+            "(SELECT COUNT(*) FROM messages m JOIN chats c ON c.id = m.chat_id WHERE c.user_id = u.id AND c.agency_id = :a) AS messages, "
+            "(SELECT m.text FROM messages m JOIN chats c ON c.id = m.chat_id WHERE c.user_id = u.id AND c.agency_id = :a "
+            "AND m.role = 'user' ORDER BY m.id DESC LIMIT 1) AS last_question, "
+            "(SELECT MAX(m.created_at) FROM messages m JOIN chats c ON c.id = m.chat_id WHERE c.user_id = u.id AND c.agency_id = :a) AS last_ts, "
+            "(SELECT e.id FROM escalations e WHERE e.user_id = :a AND e.status = 'open' AND e.chat_id IN "
+            "(SELECT id FROM chats WHERE user_id = u.id) ORDER BY e.id DESC LIMIT 1) AS open_request, "
+            "(SELECT l.label FROM leads l WHERE l.user_id = :a AND l.customer_id = u.id ORDER BY l.score DESC LIMIT 1) AS lead_label "
+            "FROM users u WHERE u.agency_id = :a AND u.role = 'customer' "
+            "ORDER BY (open_request IS NOT NULL) DESC, last_ts DESC, u.id DESC LIMIT 200", {"a": agency_id}).fetchall()
+    return [dict(r) for r in rows]
+
+
+def customer_thread(agency_id, customer_id):
+    """One of THIS agency's customers: all their chat messages, leads, visits and offers (never another agency's)."""
+    with closing(_db()) as conn:
+        cust = conn.execute("SELECT id, name, email FROM users WHERE id = ? AND agency_id = ? AND role = 'customer'",
+                            (customer_id, agency_id)).fetchone()
+        if not cust:
+            return None
+        msgs = conn.execute("SELECT m.id, m.role, m.text, datetime(m.created_at, 'unixepoch') AS at FROM messages m "
+                            "JOIN chats c ON c.id = m.chat_id WHERE c.user_id = ? AND c.agency_id = ? "
+                            "ORDER BY m.id DESC LIMIT 300", (customer_id, agency_id)).fetchall()
+        esc = conn.execute("SELECT id, reason FROM escalations WHERE user_id = ? AND status = 'open' AND chat_id IN "
+                           "(SELECT id FROM chats WHERE user_id = ?) ORDER BY id DESC LIMIT 1",
+                           (agency_id, customer_id)).fetchone()
+
+        def rows(sql):
+            return [dict(r) for r in conn.execute(sql, (agency_id, customer_id))]
+        return {
+            "customer": dict(cust),
+            "messages": [dict(m) for m in reversed(msgs)],
+            "open_request": dict(esc) if esc else None,
+            "preferences": get_preferences(customer_id),
+            "leads": rows("SELECT label, name, phone, budget_crore, society, bedrooms, timeline_months FROM leads "
+                          "WHERE user_id = ? AND customer_id = ? ORDER BY id DESC LIMIT 20"),
+            "bookings": rows("SELECT visit_date, slot, phone, property_id FROM bookings "
+                             "WHERE user_id = ? AND customer_id = ? ORDER BY visit_date, slot LIMIT 20"),
+            "offers": rows("SELECT price_text, offered_percent, final_text FROM offers "
+                           "WHERE user_id = ? AND customer_id = ? ORDER BY id DESC LIMIT 20"),
+        }
+
+
 def conversation_thread(agency_id, chat_id):
     """An agency reads one of ITS customers' conversations (never another agency's)."""
     with closing(_db()) as conn:
@@ -486,6 +721,7 @@ def customer_activity(customer_id, agency_id):
             "offers": rows("SELECT price_text, offered_percent, discount_text, final_text, conditions FROM offers "
                            "WHERE user_id = ? AND customer_id = ? ORDER BY id DESC LIMIT 50"),
             "requests": rows("SELECT reason, status FROM escalations WHERE user_id = ? AND customer_id = ? ORDER BY id DESC LIMIT 50"),
+            "preferences": get_preferences(customer_id),
             "questions": [dict(r) for r in conn.execute(
                 "SELECT m.text AS question, datetime(m.created_at, 'unixepoch') AS asked_utc FROM messages m "
                 "JOIN chats c ON c.id = m.chat_id WHERE c.user_id = ? AND m.role = 'user' ORDER BY m.id DESC LIMIT 50",
@@ -559,7 +795,22 @@ def chat_updates(user_id, agency_id, chat_id, after_human_id):
 
 
 # ---------------------------------------------------------------- schemas for function calling
+def _nullable(properties, required):
+    """Groq checks tool arguments against the schema, and the model often sends null for optional fields.
+    So every optional field accepts null (call_tool then ignores the nulls)."""
+    out = {}
+    for key, spec in properties.items():
+        spec = dict(spec)
+        if key not in required and isinstance(spec.get("type"), str):
+            spec["type"] = [spec["type"], "null"]
+            if "enum" in spec:
+                spec["enum"] = list(spec["enum"]) + [None]
+        out[key] = spec
+    return out
+
+
 def _fn(name, description, properties, required=()):
+    properties = _nullable(properties, required)
     return {"type": "function", "function": {"name": name, "description": description,
             "parameters": {"type": "object", "properties": properties, "required": list(required)}}}
 
@@ -605,13 +856,17 @@ TOOL_SCHEMAS = [
         "price_crore": _n("price in crore"), "payment_mode": {"type": "string", "enum": ["cash", "installment"]},
         "customer_phone": _s("customer's phone number"), "requested_percent": _n("percent the customer asked for, if any")},
         ["price_crore", "payment_mode", "customer_phone"]),
+    _fn("save_preferences", "Remember what the customer wants (budget, bedrooms, type, size). Call it whenever the customer states a preference; only pass what they said.", {
+        "budget_crore": _n("budget in crore, 80 lakh = 0.8"), "bedrooms": {"type": "integer"},
+        "property_type": {"type": "string", "enum": rag.VALID_TYPES}, "size_sqyd": _n("wanted size in square yards")}),
+    _fn("recommend_properties", "Personalized top matches from the customer's saved preferences, with a match percent and reasons. Needs at least 2 saved preferences.", {}),
     _fn("escalate_to_agent", "Hand over to a human agent (they reply in this same chat): discounts, negotiation, final price, legal or tax questions.", {
         "reason": _s("why a human is needed"), "name": _s("customer name"), "contact": _s("phone or email")}, ["reason"]),
 ]
 
 TOOLS = {f.__name__: f for f in (search_properties, search_knowledge, calculate_installment, save_lead,
                                   check_available_slots, book_site_visit, negotiate_discount, escalate_to_agent,
-                                  calculate_emi, send_confirmation)}
+                                  calculate_emi, send_confirmation, save_preferences, recommend_properties)}
 ALLOWED_ARGS = {s["function"]["name"]: set(s["function"]["parameters"]["properties"]) for s in TOOL_SCHEMAS}
 
 
@@ -623,7 +878,7 @@ def call_tool(name, arguments, ctx):
         args = json.loads(arguments) if isinstance(arguments, str) and arguments.strip() else (arguments or {})
         if not isinstance(args, dict):
             return {"error": "arguments must be a JSON object"}
-        args = {k: v for k, v in args.items() if k in ALLOWED_ARGS[name]}  # ignores anything else, e.g. user_id
+        args = {k: v for k, v in args.items() if k in ALLOWED_ARGS[name] and v is not None}  # ignores nulls and anything else, e.g. user_id
         return fn(ctx, **args)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"}

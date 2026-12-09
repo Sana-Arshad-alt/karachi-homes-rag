@@ -16,6 +16,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import agent
@@ -25,6 +26,7 @@ import tools
 BASE = Path(__file__).parent
 DB_PATH = BASE / "users.db"
 
+AGENCY_PASSWORD = os.getenv("AGENCY_PASSWORD", "Agency@2026")   # password of the 4 agency accounts (set it in .env)
 SESSION_DAYS = 7
 PBKDF2_ITERATIONS = 600_000
 COOKIE = "session"
@@ -87,7 +89,31 @@ def init_db():
         if "agency_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(chats)")}:
             conn.execute("ALTER TABLE chats ADD COLUMN agency_id INTEGER")
         conn.execute("UPDATE chats SET agency_id = user_id WHERE agency_id IS NULL")
+        seed_agencies(conn)
         conn.commit()
+
+
+def agency_email(name):
+    return re.sub(r"[^a-z0-9]+", "", name.lower()) + "@karachihomes.pk"
+
+
+def seed_agencies(conn):
+    """The 4 fixed agencies (DHA, Bahria Town, Gulshan-e-Iqbal, Malir). Customers of old agencies move to DHA."""
+    ids = {}
+    for name in tools.AGENCY_AREAS:
+        row = conn.execute("SELECT id FROM users WHERE email = ?", (agency_email(name),)).fetchone()
+        if not row:
+            cur = conn.execute("INSERT INTO users (name, email, password_hash, role, agency_id, created_at) VALUES (?,?,?,?,NULL,?)",
+                               (name, agency_email(name), hash_password(AGENCY_PASSWORD), "agency", int(time.time())))
+            ids[name] = cur.lastrowid
+        else:
+            ids[name] = row["id"]
+    marks = ",".join("?" * len(ids))
+    first = ids["DHA"]
+    conn.execute(f"UPDATE users SET agency_id = ? WHERE role = 'customer' AND (agency_id IS NULL OR agency_id NOT IN ({marks}))",
+                 (first, *ids.values()))
+    conn.execute(f"UPDATE chats SET agency_id = ? WHERE agency_id NOT IN ({marks}) AND user_id IN "
+                 "(SELECT id FROM users WHERE role = 'customer')", (first, *ids.values()))
 
 
 # ---------------------------------------------------------------- passwords
@@ -159,7 +185,8 @@ def owner_id(user):
 
 
 def user_payload(u):
-    return {"name": u["name"], "email": u["email"], "role": u["role"], "agency_name": u.get("agency_name")}
+    agency = u.get("agency_name") or (u["name"] if u["role"] == "agency" else None)
+    return {"name": u["name"], "email": u["email"], "role": u["role"], "agency_name": agency}
 
 
 # ---------------------------------------------------------------- rate limiting
@@ -233,14 +260,15 @@ class SignupRequest(BaseModel):
     name: str
     email: str
     password: str
-    role: str = "agency"             # "agency" (human agent / staff) or "customer"
+    role: str = "customer"           # only customers can sign up; the 4 agency accounts are created by the platform
     agency_id: int | None = None     # customers choose the agency they chat with
 
 
 class LoginRequest(BaseModel):
-    email: str
+    email: str = ""
     password: str
-    role: str | None = None          # the option chosen on the login page
+    role: str | None = None          # the option chosen on the landing page
+    agency_id: int | None = None     # agency staff log in by choosing their agency
 
 
 class ChatRequest(BaseModel):
@@ -253,10 +281,19 @@ def home():
     return FileResponse(BASE / "static" / "index.html")
 
 
+@app.get("/properties")
+def browse(type: str | None = None, bedrooms: int | None = None, max_price: float | None = None, user=Depends(customer_only)):
+    """Website search bar / featured listings: only the customer's own agency area."""
+    cards = tools.browse_properties(tools.agency_societies(user["agency_name"]), type, bedrooms, max_price)
+    return {"area": user["agency_name"], "cards": cards}
+
+
 @app.get("/agencies")
 def list_agencies():
     with closing(db()) as conn:
-        rows = conn.execute("SELECT id, name FROM users WHERE role = 'agency' ORDER BY name LIMIT 200").fetchall()
+        marks = ",".join("?" * len(tools.AGENCY_AREAS))
+        rows = conn.execute(f"SELECT id, name FROM users WHERE role = 'agency' AND name IN ({marks}) ORDER BY id",
+                            tuple(tools.AGENCY_AREAS)).fetchall()
     return {"agencies": [dict(r) for r in rows]}
 
 
@@ -269,7 +306,9 @@ def signup(req: SignupRequest, request: Request, response: Response):
 
     name = " ".join(req.name.split())
     email = req.email.strip().lower()
-    if req.role not in ("agency", "customer"):
+    if req.role == "agency":
+        raise HTTPException(403, "The 4 agency accounts are created by the platform. Please log in as Agency.")
+    if req.role != "customer":
         raise HTTPException(400, "Please choose Customer or Agency.")
     if not 1 <= len(name) <= 60:
         raise HTTPException(400, "Please enter a name (up to 60 characters).")
@@ -283,6 +322,8 @@ def signup(req: SignupRequest, request: Request, response: Response):
         agency_id = agency_name = None
         if req.role == "customer":
             ag = conn.execute("SELECT id, name FROM users WHERE id = ? AND role = 'agency'", (req.agency_id,)).fetchone() if req.agency_id else None
+            if ag and ag["name"] not in tools.AGENCY_AREAS:
+                ag = None
             if not ag:
                 raise HTTPException(400, "Please choose a valid agency.")
             agency_id, agency_name = ag["id"], ag["name"]
@@ -299,13 +340,18 @@ def signup(req: SignupRequest, request: Request, response: Response):
 @app.post("/login")
 def login(req: LoginRequest, request: Request, response: Response):
     email = req.email.strip().lower()[:254]
-    key = f"login:{email}:{client_ip(request)}"
+    by_agency = req.role == "agency" and req.agency_id is not None
+    key = f"login:{'agency' + str(req.agency_id) if by_agency else email}:{client_ip(request)}"
     if is_blocked(key, 5, 600):
         raise HTTPException(429, "Too many failed attempts. Please try again in 10 minutes.")
 
     with closing(db()) as conn:
-        row = conn.execute("SELECT u.id, u.name, u.email, u.role, u.password_hash, a.name AS agency_name FROM users u "
-                           "LEFT JOIN users a ON a.id = u.agency_id WHERE u.email = ?", (email,)).fetchone()
+        base = ("SELECT u.id, u.name, u.email, u.role, u.password_hash, a.name AS agency_name FROM users u "
+                "LEFT JOIN users a ON a.id = u.agency_id WHERE ")
+        if by_agency:
+            row = conn.execute(base + "u.id = ? AND u.role = 'agency'", (req.agency_id,)).fetchone()
+        else:
+            row = conn.execute(base + "u.email = ?", (email,)).fetchone()
         ok = verify_password(req.password[:128], row["password_hash"] if row else DUMMY_HASH)
         if not row or not ok:
             record(key)
@@ -315,7 +361,8 @@ def login(req: LoginRequest, request: Request, response: Response):
         attempts.pop(key, None)
         conn.execute("DELETE FROM sessions WHERE expires_at < ?", (int(time.time()),))
         start_session(conn, row["id"], response)
-    return {"user": {"name": row["name"], "email": row["email"], "role": row["role"], "agency_name": row["agency_name"]}}
+    agency = row["agency_name"] or (row["name"] if row["role"] == "agency" else None)
+    return {"user": {"name": row["name"], "email": row["email"], "role": row["role"], "agency_name": agency}}
 
 
 @app.post("/logout")
@@ -387,6 +434,19 @@ def post_inbox_resolve(esc_id: int, user=Depends(agency_only)):
     return {"ok": True}
 
 
+@app.get("/agency/customers")
+def agency_customers(user=Depends(agency_only)):
+    return {"customers": tools.customer_list(user["id"])}
+
+
+@app.get("/agency/customers/{customer_id}")
+def agency_customer(customer_id: int, user=Depends(agency_only)):
+    data = tools.customer_thread(user["id"], customer_id)
+    if not data:
+        raise HTTPException(404, "Not found.")
+    return data
+
+
 @app.get("/conversations/{chat_id}")
 def get_conversation(chat_id: int, user=Depends(agency_only)):
     data = tools.conversation_thread(user["id"], chat_id)
@@ -417,26 +477,20 @@ def new_chat(user=Depends(current_user)):
     return {"ok": True}
 
 
-def answer_question(message, hist, user_id, chat_id=None, customer_id=None):
-    """Run the tool-calling agent. If the agent breaks (not a rate limit), fall back to the plain RAG answer."""
+def answer_question(message, hist, user_id, chat_id=None, customer_id=None, agency_name=None):
+    """Run the tool-calling agent. The agency's area limit is applied inside the tools."""
     with lock:
         if AGENT_MODE:
-            try:
-                result = agent.run(message, hist, user_id, chat_id, customer_id)
-                hist.append((message, result["reply"]))
-                return result["reply"], result["info"], result["cards"]
-            except Exception as e:
-                low = str(e).lower()
-                if "429" in low or "rate" in low or "limit" in low:
-                    raise
-                traceback.print_exc()
-        reply = rag.ask(message, hist)
+            result = agent.run(message, hist, user_id, chat_id, customer_id, agency_name)
+            hist.append((message, result["reply"]))
+            return result["reply"], result["info"], result["cards"]
+        reply = rag.ask(message, hist)   # AGENT_MODE=0 only: plain RAG, not limited to the agency area
         info = dict(rag.last_stats)
         return reply, info, info.pop("cards", [])
 
 
 @app.post("/chat")
-def chat(req: ChatRequest, user=Depends(current_user)):
+def chat(req: ChatRequest, user=Depends(customer_only)):
     message = req.message.strip()
     if not message:
         raise HTTPException(400, "Empty message.")
@@ -463,8 +517,7 @@ def chat(req: ChatRequest, user=Depends(current_user)):
         return {"reply": None, "info": None, "cards": [], "handoff": True}
 
     try:
-        reply, info, cards = answer_question(message, hist, owner_id(user), chat_id,
-                                                user["id"] if user["role"] == "customer" else None)
+        reply, info, cards = answer_question(message, hist, owner_id(user), chat_id, user["id"], user["agency_name"])
     except Exception as e:
         traceback.print_exc()  # the full error stays in the server terminal
         low = str(e).lower()
@@ -483,6 +536,7 @@ def chat(req: ChatRequest, user=Depends(current_user)):
     return {"reply": reply, "info": info, "cards": cards}
 
 
+app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")   # images, later the PWA files
 init_db()
 tools.init_tables()
 
