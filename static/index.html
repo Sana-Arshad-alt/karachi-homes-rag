@@ -277,6 +277,28 @@
     .auth-wrap .hero h2 { font-size: 30px; margin: 0 0 8px; line-height: 1.1; }
     .auth-wrap .hero p { font-size: 15px; max-width: none; }
   }
+
+  /* ===== agency screen ===== */
+  #agencyView > header.abanner { background: linear-gradient(120deg, #0f1c3d 0%, #1d4ed8 100%); color: #fff; border-radius: 24px; padding: 18px 26px; position: relative; overflow: hidden; box-shadow: 0 14px 34px rgba(29,78,216,.28); margin-bottom: 14px; }
+  .abanner::after { content: ""; position: absolute; right: 0; bottom: 0; width: 55%; height: 100%; background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 160' fill='none' stroke='white' stroke-width='2' stroke-linejoin='round'><path d='M0 150h600'/><path d='M30 150V92h46v58M90 150V60h56v90M160 150V104h40v50M214 150V30h60v120M290 150V84h50v66M356 150V50h58v100M428 150V98h44v52M486 150V70h54v80M550 150v-48h36v48'/><path d='M104 76h28M104 96h28M104 116h28M228 48h32M228 70h32M228 92h32M228 114h32M370 66h30M370 88h30M370 110h30M500 86h26M500 108h26'/></svg>") no-repeat right bottom / contain; opacity: .22; pointer-events: none; }
+  .abanner > * { position: relative; z-index: 1; }
+  .abanner h1, .abanner .sub { color: #fff; } .abanner .sub { opacity: .8; }
+  .abanner .logo { background: rgba(255,255,255,.16); }
+  .abanner .ghost { background: rgba(255,255,255,.14); color: #fff; border-color: rgba(255,255,255,.35); }
+  .abanner .ghost:hover { background: rgba(255,255,255,.26); }
+  .abanner .badge { background: rgba(255,255,255,.22); color: #fff; }
+  .astats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 14px; }
+  .astat { background: #fff; border-radius: 18px; padding: 12px 18px; display: flex; align-items: center; gap: 12px; box-shadow: 0 6px 20px rgba(30,60,80,.08); border-left: 5px solid #1d4ed8; }
+  .astat b { font-size: 28px; color: #1d4ed8; line-height: 1; } .astat span { color: var(--muted); font-size: 13.5px; }
+  .astat.need { border-left-color: #e0483b; } .astat.need b { color: #e0483b; }
+  .astat.hot { border-left-color: #f59e0b; } .astat.hot b { color: #d97706; }
+  .avatar { width: 38px; height: 38px; border-radius: 50%; background: linear-gradient(135deg, #2f6bff, #1d4ed8); color: #fff; display: grid; place-items: center; font-weight: 700; flex: none; }
+  .cust { display: flex; gap: 10px; align-items: center; } .cust .ctext { flex: 1; min-width: 0; }
+  .cust:hover { border-color: #b9ccff; }
+  .empty.big { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; padding: 70px 24px; color: var(--muted); }
+  .empty.big strong { color: #0f1c3d; font-size: 18px; }
+  .empty.big span { max-width: 320px; }
+  @media (max-width: 600px) { .astats { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -463,7 +485,7 @@
 
 <!-- ======================= AGENCY: customers list ======================= -->
 <div class="app" id="agencyView" hidden>
-  <header>
+  <header class="abanner">
     <div class="brand">
       <div class="logo">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h2M14 8h2M8 12h2M14 12h2M10 21v-4h4v4"/></svg>
@@ -479,13 +501,21 @@
       <button class="ghost" id="agencyLogout" type="button">Log out</button>
     </div>
   </header>
+  <div class="astats">
+    <div class="astat"><b id="stCust">0</b><span>Customers</span></div>
+    <div class="astat need"><b id="stNeed">0</b><span>Need a human</span></div>
+    <div class="astat hot"><b id="stHot">0</b><span>Hot leads</span></div>
+  </div>
   <div class="agency-grid">
     <aside class="panel">
       <h3 id="custCount">Customers</h3>
       <div id="custList"></div>
     </aside>
     <section class="panel" id="custPane">
-      <div class="empty" id="custEmpty">Choose a customer on the left to read their chat.</div>
+      <div class="empty big" id="custEmpty">
+        <svg viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="#1d4ed8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14h44a4 4 0 0 1 4 4v22a4 4 0 0 1-4 4H30l-12 10V44h-8a4 4 0 0 1-4-4V18a4 4 0 0 1 4-4z"/><path d="M20 26h24M20 34h14"/></svg>
+        <strong>Choose a customer</strong><span>Pick a name on the left to read the chat, see leads and reply when they need you.</span>
+      </div>
       <div id="custDetail" hidden>
         <strong id="custName"></strong>
         <div class="cinfo" id="custInfo"></div>
@@ -1106,18 +1136,24 @@ async function loadCustomers() {
   if (!r.ok) return;
   const items = r.data.customers || [];
   $("custCount").textContent = "Customers (" + items.length + ")";
+  $("stCust").textContent = items.length;
+  $("stNeed").textContent = items.filter(c => c.open_request).length;
+  $("stHot").textContent = items.filter(c => c.lead_label === "Hot").length;
   const list = $("custList");
   list.innerHTML = "";
   if (!items.length) list.appendChild(el("div", "empty", "No customer has signed up for this agency yet."));
   items.forEach(c => {
     const b = el("button", "cust" + (c.id === currentCust ? " active" : ""));
     b.type = "button";
+    b.appendChild(el("span", "avatar", (c.name || "?").trim().charAt(0).toUpperCase()));
+    const txt = el("div", "ctext");
     const row = el("div", "row");
     row.appendChild(el("strong", null, c.name));
     if (c.open_request) row.appendChild(el("span", "pill need", "Needs you"));
     else if (c.lead_label) row.appendChild(el("span", "pill " + c.lead_label, c.lead_label));
-    b.appendChild(row);
-    b.appendChild(el("div", "csub", c.last_question || "No messages yet"));
+    txt.appendChild(row);
+    txt.appendChild(el("div", "csub", c.last_question || "No messages yet"));
+    b.appendChild(txt);
     b.onclick = () => { currentCust = c.id; loadCustomers(); loadCustomerThread(true); };
     list.appendChild(b);
   });
