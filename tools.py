@@ -3,6 +3,7 @@
 Every tool gets a ctx dict. ctx["user_id"] (the agency account) is set by the server and
 can never be chosen by the LLM, so one agency cannot read or change another agency's data.
 """
+import csv
 import json
 import os
 import re
@@ -30,11 +31,23 @@ MAX_EMAILS_PER_DAY = int(os.getenv("MAX_EMAILS_PER_DAY", "30"))   # per agency, 
 
 # the 4 fixed agencies: name -> words that identify their area in the listing "society" names
 AGENCY_AREAS = {
-    "DHA": ["DHA", "Defence"],
+    "DHA": ["DHA"],
     "Bahria Town": ["Bahria"],
-    "Gulshan-e-Iqbal": ["Gulshan"],
+    "Gulshan-e-Iqbal": ["Gulshan-e-Iqbal"],   # not Gulshan-e-Maymar
     "Malir": ["Malir"],
 }
+
+
+def _listing_societies():
+    """Every society name that really exists in the listings file (rag.VALID_SOCIETIES is only a short list)."""
+    try:
+        with open(Path(__file__).parent / "data" / "clean" / "properties.csv", newline="", encoding="utf-8") as f:
+            return {row["society"].strip() for row in csv.DictReader(f) if row.get("society")}
+    except Exception:
+        return set()
+
+
+ALL_SOCIETIES = sorted(_listing_societies() | set(rag.VALID_SOCIETIES))
 
 
 def agency_societies(agency_name):
@@ -42,7 +55,7 @@ def agency_societies(agency_name):
     keys = AGENCY_AREAS.get(agency_name)
     if not keys:
         return []
-    return [s for s in rag.VALID_SOCIETIES
+    return [s for s in ALL_SOCIETIES
             if any(re.search(r"\b" + re.escape(k) + r"\b", s, re.I) for k in keys)]
 
 
