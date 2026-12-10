@@ -1,93 +1,135 @@
-Karachi Homes Realty: RAG Assistant
+Karachi Homes Realty: Agentic AI + RAG SaaS
 
-A chatbot for a (fictional) Karachi real estate agency. Customers ask in English or Roman Urdu. The bot answers from company documents and from real property listings, and refers the customer to a human agent when the answer is not in the data.
+Live app: https://karachihomes.duckdns.org
+Author: Sana Arshad (individual final project)
 
-What it does
-Answers questions about commission, office timings, payment plans, societies and the buying process from the knowledge documents.
-Searches 1,829 Karachi listings by society, type, bedrooms and budget, and shows each result as a property card.
-Understands short follow-ups ("r rental ka?", "yes plz") by rewriting them into a full question.
-Does not guess: discounts, negotiation and anything missing from the data go to a human agent.
-Login / sign up, a separate chat history per user, and browser voice input (speak your question) with optional read-aloud.
-How a question is answered
-question -> rewrite (follow-ups only) -> analyze (intent, filters, English search query)
-         -> search (knowledge docs OR listings with filters) -> answer from the retrieved text only
+An AI assistant for real estate agencies in Karachi. Customers write in English or Roman Urdu. The assistant answers from the agency's documents (RAG), searches real listings, calculates installments, saves leads, books site visits, offers rule-based discounts and recommends properties from saved preferences. When a human is needed, the chat is handed over to the agency.
 
-Price maths (for example "8 crore" to rupees) is done in Python, not by the LLM. Repeated questions are served from a cache.
+1. Problem
 
-Agent mode (tools)
+Who: property buyers in Karachi, and the agencies that serve them.
 
-The chat is run by a tool-calling agent (agent.py, tools.py). The LLM decides which tools to call, one step at a time, until it can answer:
+Pain:
 
+Simple questions (commission, payment plans, office timings) wait for a human reply, often for hours.
+Buyers scroll through thousands of ads to find one flat or house in one area with their budget and bedrooms.
+Agencies lose leads: details are taken by phone, visits are booked by hand, and nobody tracks which customer is serious.
+2. Solution
+
+One AI assistant per agency. There are four agencies, one per area: DHA, Bahria Town, Gulshan-e-Iqbal and Malir. A customer signs up for one agency and sees only that agency's area. An agency account sees only its own customers.
+
+Part	What it does
+RAG	Fees, plans, policies and society information are answered from our documents, retrieved with embeddings (ChromaDB). The answer is written only from the retrieved text.
+Real listings	1,829 Karachi listings, filtered by area, type, bedrooms and price, shown as property cards.
+Agent with tools	A tool-calling agent decides which tool to use, step by step, until it can answer (see the tool list below).
+Recommendations	The customer's saved preferences (budget, bedrooms, type, size) are scored against the listings. Each recommendation shows a match percent and the reason.
+Human hand-over	For a final price, legal or tax advice, or a bigger discount than allowed, the AI stops, and the agency replies in the same chat.
+SaaS	Sign up and login, separate data per customer and per agency, a web UI, and a live deployment.
+Mobile app	The site is a Progressive Web App (PWA): it can be installed on a phone from the browser.
+3. Architecture
+HTTPS
+HTTPS
+tool calls
+Customerbrowser or installed PWA
+Caddy / reverse proxyAWS EC2
+Agency staffbrowser
+FastAPI serverapi.py
+Auth and rolessignup, login, sessions, ratelimits
+Agent loopagent.py, max 5 steps
+SQLiteusers, chats, leads,visits, offers, preferences
+Groq LLMgpt-oss-120b / 20b
+Toolstools.py
+ChromaDBknowledge documents
+ChromaDB1,829 listings
+Gmail SMTPvisit confirmation
+Kaggle Zameen CSVclean_data.py
+ingest.pyembeddings
+Knowledge documentsdata/knowledge/*.md
+
+How one message is handled
+
+The browser sends the message to /chat. The server reads the logged-in account from the session cookie and finds its agency and area. These values are never taken from the browser or the LLM.
+The agent sends the conversation and the tool list to the LLM. The LLM picks a tool (or answers directly).
+The server runs the tool. Every tool call is limited to the agency's area and the customer's own data. The result goes back to the LLM.
+This repeats for up to 5 steps. The final answer and any property cards are returned to the browser.
+If the chat is handed over, the AI stops answering. The customer's messages go to the agency screen, and the agency's reply appears in the customer's chat.
+4. Agent tools
 Tool	What it does
-search_properties	Filtered search of the real listings (shown as cards)
-search_knowledge	RAG search of the agency documents
-calculate_installment	Exact down payment and monthly installment (Python, not the LLM)
-save_lead	Saves the customer and scores the lead Hot, Warm or Cold
-check_available_slots / book_site_visit	Books a site visit (24 hours notice, fixed slots, no double booking)
-calculate_emi	Monthly EMI for a bank loan with interest (reducing-balance formula in Python)
-send_confirmation	E-mails a visit confirmation through Gmail SMTP. Fixed template, only for an existing booking whose phone matches, one e-mail per booking, daily limit per agency
-negotiate_discount	Fixed rules decide the discount (cash 3%, booked visit +1%, ready within a month +1%, maximum 5%). The LLM only communicates it and cannot invent one
-escalate_to_agent	Hands discounts, negotiation, legal and tax questions to a human
+search_properties	Filtered search of real listings (type, bedrooms, price, society), limited to the agency's area. Shown as cards.
+search_knowledge	RAG search over the agency documents.
+calculate_installment	Down payment and monthly installment, calculated in Python.
+calculate_emi	Bank loan EMI with interest (reducing balance), calculated in Python.
+save_lead	Saves name and contact and scores the lead Hot, Warm or Cold.
+check_available_slots / book_site_visit	Site visits with 24 hours notice, fixed slots and no double booking.
+send_confirmation	E-mails the visit confirmation (Gmail SMTP, fixed template, one e-mail per booking).
+negotiate_discount	Fixed rules decide the discount: cash 3%, booked visit +1%, Hot lead +1%, maximum 5%. The LLM only communicates it and cannot invent one.
+save_preferences	Remembers the customer's budget, bedrooms, type and size.
+recommend_properties	Scores listings (budget 40, bedrooms 25, type 20, size 15) and returns the top matches with reasons.
+escalate_to_agent	Opens a hand-over request for the human agency.
 
-The logged-in account is the agency. Leads, bookings and hand-overs are stored per agency, the account id is added by the server (the LLM cannot choose it), and the "Leads" button shows only that agency's data. Set AGENT_MODE=0 to switch back to plain RAG answers.
+The maths (prices, installments, EMI, discounts, scores) is always done in Python, never by the LLM.
 
-Accounts and roles
+5. Roles and data isolation
+	Customer	Agency
+Sign up	Yes, chooses one of the 4 agencies	No. The 4 agency accounts are created by the platform.
+Sees	Own chats, visits, offers, preferences and hand-over requests ("My activity"), and only listings of the chosen agency's area	Own customers, their full chats, leads, visits, offers and the hand-over requests
+Human hand-over	Waits for the reply in the same chat	Opens the customer, reads the chat, replies, marks resolved
 
-There are two kinds of accounts, chosen on the login and sign-up page:
+Agency-only pages return 403 to customers. Every query is scoped on the server by the account id.
 
-Agency (human agent / staff): sees everything of its own agency: leads, site visits, discount offers, hand-over inbox, its customers and the full transcripts of their conversations.
-Customer: signs up for one agency and sees only their own chats, site visits, discount offers and hand-over requests ("My activity"). The agency can see a customer's chats and bookings; the sign-up form says so.
-
-Every query is scoped on the server by the account's agency or customer id (never taken from the LLM or the browser), and agency-only pages return 403 to customers. Listings and the knowledge documents are still shared between agencies; per-agency uploads are the next step.
-
-E-mail setup (Gmail)
-Turn on 2-Step Verification for the Gmail account, then create an App Password (Google Account, Security, App passwords).
-Put GMAIL_ADDRESS and GMAIL_APP_PASSWORD in .env (see .env.example). Without them the booking still works and the agent says the email could not be sent.
-Some free hosts block outgoing SMTP ports; check this before deploying.
-Human hand-over
-
-When the agent calls escalate_to_agent, the chat is handed to a person. The AI stops answering that chat, the customer's next messages go to the Inbox, and the human replies from there; the reply appears in the customer's chat within a few seconds. "Mark as resolved" gives the chat back to the AI. In this version the customer chat and the inbox use the same agency login (open them in two tabs); a public customer link is the next step.
-
-Data (please read)
+6. Data (please read)
 Data	Source
-Property listings	Real: Zameen.com listings from the Kaggle dataset "Zameen.com Property Data Pakistan 2023" (Karachi rows, cleaned)
-FAQ, societies, payment plans, company policy	AI-generated demo documents (fees, plans and policies are fictional)
-Test questions	Written by us
+Property listings	Real. Zameen.com listings from the Kaggle dataset "Zameen.com Property Data Pakistan 2023" (Karachi rows, cleaned). Prices are a 2023 snapshot.
+FAQ, societies, payment plans, company policy	AI-generated demo documents. Fees, plans and policies are fictional.
+Test questions	Written by the author.
 
-Property type (house / flat / plot) is inferred from the listing name and bedrooms, because the dataset has no type column. Prices are a 2023 snapshot.
+Property type (house, flat or plot) is inferred from the listing name and bedrooms, because the dataset has no type column.
 
-Tech
-
-Python 3.12, ChromaDB (vector search), Groq (openai/gpt-oss-20b for understanding the question, openai/gpt-oss-120b for the answer), FastAPI, plain HTML/JS front end, SQLite for users and chat history.
-
-Setup
+7. Tech stack
+Backend: Python 3.12, FastAPI, Uvicorn
+LLM: Groq API (openai/gpt-oss-120b for answers and the agent, openai/gpt-oss-20b for understanding the question)
+RAG: ChromaDB with the default MiniLM embeddings, metadata filters
+Database: SQLite (users, sessions, chats, leads, visits, offers, preferences)
+Frontend: HTML, CSS and JavaScript, browser voice input (Web Speech API), PWA
+Deployment: AWS EC2 (Ubuntu), systemd service, HTTPS with a free DuckDNS domain
+8. Run it locally
 py -3.12 -m venv .venv
 .venv\Scripts\activate
 python -m pip install -r requirements.txt
-Copy .env.example to .env and put your Groq key in it.
-Download the Kaggle CSV and place it at data/raw/archive/zameen.csv (see data/raw/PUT_ZAMEEN_CSV_HERE.txt).
-Build the data and the database:
-python clean_data.py
-python ingest.py
-Start the app and open http://127.0.0.1:8000
-python api.py
+Copy .env.example to .env and fill it in (never commit .env):
+GROQ_API_KEY=your_groq_key
+AGENCY_PASSWORD=a_strong_password_for_the_4_agency_accounts
+GMAIL_ADDRESS=optional
+GMAIL_APP_PASSWORD=optional
+The cleaned listings are in data/clean/properties.csv. To rebuild them, put the Kaggle CSV at data/raw/archive/zameen.csv and run python clean_data.py.
+Build the vector database: python ingest.py
+Start the app: python api.py, then open http://127.0.0.1:8000
 
-Optional: python eval_rag.py runs 34 test questions and prints score, tokens and time.
+Agency login: choose the agency on the first page, then enter AGENCY_PASSWORD.
 
-Results
+9. Mobile app (PWA)
 
-On our own 34-question test set the bot passed 34/34 in the last complete run, and average tokens per question went from about 1,224 to about 1,004 (shorter prompts, 3 knowledge chunks instead of 4, a cache, and listings shown as cards instead of generated text). The property cards, strict "under / above" price filters, login and voice features were added after that run, so re-run python eval_rag.py to refresh the numbers. A smaller model for answers was tried and dropped because accuracy fell to 94%.
+The site is installable. On Android (Chrome or Edge) press Install app in the page, or the browser menu, Add to Home screen. On iPhone (Safari) use Share, Add to Home Screen. The app opens full screen with its own icon. It needs HTTPS (the live link has it) and an internet connection to chat.
 
-Security notes (demo level)
+10. Deployment (AWS EC2)
+Launch an Ubuntu 24.04 EC2 instance, with ports 22 (your IP only), 80 and 443 open.
+Clone the repo, create a virtual environment, install the requirements, create .env, run python ingest.py.
+Run the app with a systemd service (uvicorn api:app --host 127.0.0.1 --port 8000).
+Put a reverse proxy (Caddy) in front for automatic HTTPS, pointing a DuckDNS domain at the instance.
+Update with git pull and sudo systemctl restart karachi.
+11. Security notes (demo level)
+Passwords are stored as salted PBKDF2 hashes. Session tokens are stored hashed. The cookie is HttpOnly (and Secure on HTTPS). Login and chat are rate limited.
+The agency, customer and area limits come from the server session, never from the LLM or the browser.
+There is no e-mail verification and no password reset, so this is not production ready.
+12. Limitations
+Listings are a 2023 snapshot, not live data.
+The knowledge documents are shared by all agencies. Per-agency uploads are a next step.
+Visit-confirmation e-mails need a host that allows outgoing SMTP. Some free hosts block it.
+The test questions were written by the same author as the documents, so scores are optimistic. eval_rag.py was last run before the agent was added, so re-run it for fresh numbers.
+Very short Roman Urdu messages can get an English answer.
+Voice input uses the browser's speech service (Chrome or Edge).
+The Groq free tier has usage limits. Agent mode uses about 3,000 tokens per question.
+The mobile app is a PWA, not a native Android or iOS app.
+13. Credits
 
-Passwords are stored as salted PBKDF2 hashes, session tokens are stored hashed, the cookie is HttpOnly, and login and chat are rate limited. There is no HTTPS, e-mail verification or password reset, so this is not production ready.
-
-Limitations
-The listings are a snapshot, not live data. A scheduled refresh is a planned next step.
-The 34 test questions were written by the same team that wrote the documents, so the score is optimistic.
-Very short Roman Urdu messages can be answered in English.
-Voice input uses the browser's speech recognition (Chrome or Edge); audio may be processed by the browser vendor's service. Read-aloud works best for English answers.
-The Groq free tier has usage limits.
-Credits
-
-UI inspired by "State: Real Estate Agency" by Surja Sen Das Raj and the "Radiant" real estate concept (Dribbble). The skyline background is drawn in SVG.
+UI inspired by "State: Real Estate Agency" by Surja Sen Das Raj and the "Radiant" real estate concept (Dribbble), and by a DreamHomes real estate layout. The house and skyline images are drawn in SVG.

@@ -277,6 +277,18 @@ class ChatRequest(BaseModel):
 
 
 # ---------------------------------------------------------------- routes
+@app.get("/sw.js")
+def service_worker():
+    """The service worker must be served from the site root so it can control the whole site."""
+    return FileResponse(BASE / "static" / "sw.js", media_type="application/javascript",
+                        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"})
+
+
+@app.get("/manifest.json")
+def web_manifest():
+    return FileResponse(BASE / "static" / "manifest.json", media_type="application/manifest+json")
+
+
 @app.get("/")
 def home():
     return FileResponse(BASE / "static" / "index.html")
@@ -431,6 +443,32 @@ def post_inbox_reply(esc_id: int, req: ReplyRequest, user=Depends(agency_only)):
 @app.post("/inbox/{esc_id}/resolve")
 def post_inbox_resolve(esc_id: int, user=Depends(agency_only)):
     if not tools.inbox_resolve(user["id"], esc_id):
+        raise HTTPException(404, "Not found.")
+    return {"ok": True}
+
+
+class DocUpload(BaseModel):
+    title: str = ""
+    text: str = ""
+
+
+@app.get("/agency/docs")
+def agency_docs(user=Depends(agency_only)):
+    return {"docs": tools.list_docs(user["id"])}
+
+
+@app.post("/agency/docs")
+def agency_doc_add(req: DocUpload, user=Depends(agency_only)):
+    with lock:
+        result = tools.add_doc(user["id"], req.title, req.text)
+    if result.get("error"):
+        return JSONResponse({"error": result["error"]}, status_code=400)
+    return result
+
+
+@app.delete("/agency/docs/{doc_id}")
+def agency_doc_delete(doc_id: int, user=Depends(agency_only)):
+    if not tools.delete_doc(user["id"], doc_id):
         raise HTTPException(404, "Not found.")
     return {"ok": True}
 

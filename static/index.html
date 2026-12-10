@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Karachi Homes Realty Assistant</title>
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#1d4ed8">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Karachi Homes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="icon" type="image/png" href="/static/icon-192.png">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
 <style>
   :root {
     color-scheme: light;
@@ -422,6 +430,7 @@
     <div class="actions">
       <span class="who" id="userLabel"></span>
       <span class="badge" id="roleBadge"></span>
+      <button class="ghost" id="installBtn" type="button" hidden>Install app</button>
       <button class="ghost" id="myBtn" type="button">My activity</button>
       <button class="ghost" id="logout" type="button">Log out</button>
     </div>
@@ -497,6 +506,7 @@
     </div>
     <div class="actions">
       <span class="badge" id="agencyBadge">Agency</span>
+      <button class="ghost" id="docsBtn" type="button">Documents</button>
       <button class="ghost" id="dashBtn" type="button">Leads &amp; visits</button>
       <button class="ghost" id="agencyLogout" type="button">Log out</button>
     </div>
@@ -529,6 +539,21 @@
       <button class="ghost" id="resolveBtn" type="button" hidden>Mark as resolved (give the chat back to the AI)</button>
       <div class="error" id="threadMsg"></div>
     </section>
+  </div>
+</div>
+
+<div class="dash" id="docs" hidden>
+  <div class="dash-card">
+    <div class="dash-head"><h3>Our documents for the AI</h3><button class="ghost" id="docsClose" type="button">Close</button></div>
+    <p style="color:var(--muted);font-size:14px;margin:0 0 12px">Upload your agency's own fees, plans and policies (.md or .txt, up to 100 KB, 10 documents). The assistant uses them first when your customers ask. Other agencies never see them.</p>
+    <div style="display:grid;gap:8px;margin-bottom:10px">
+      <input id="docTitle" type="text" placeholder="Title (for example: Payment plans 2026)" maxlength="80">
+      <input id="docFile" type="file" accept=".md,.txt,text/plain,text/markdown">
+      <textarea id="docText" rows="4" placeholder="...or paste the text here" style="font:inherit;padding:10px 14px;border-radius:16px;border:1px solid var(--line)"></textarea>
+      <button class="send" id="docUpload" type="button">Upload</button>
+    </div>
+    <div class="error" id="docMsg" role="alert"></div>
+    <div id="docList"></div>
   </div>
 </div>
 
@@ -639,7 +664,7 @@ $("agencySelect").addEventListener("change", syncAgencyUser);
 function setMode(m) { mode = m; refreshAuthUi(); }
 
 function hideAll() {
-  ["dash", "my", "transcript"].forEach(id => { $(id).hidden = true; });
+  ["dash", "my", "transcript", "docs"].forEach(id => { $(id).hidden = true; });
   stopSpeaking();
   stopListening();
   document.body.classList.remove("site");
@@ -1240,6 +1265,64 @@ async function loadResults(filters) {
 $("searchForm").addEventListener("submit", e => {
   e.preventDefault();
   loadResults({ type: $("sType").value, bedrooms: $("sBeds").value, max_price: $("sPrice").value });
+});
+
+/* ---------------- mobile app (PWA): service worker and the Install button ---------------- */
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
+}
+let installPrompt = null;
+window.addEventListener("beforeinstallprompt", e => { e.preventDefault(); installPrompt = e; $("installBtn").hidden = false; });
+$("installBtn").addEventListener("click", async () => {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  await installPrompt.userChoice;
+  installPrompt = null;
+  $("installBtn").hidden = true;
+});
+window.addEventListener("appinstalled", () => { $("installBtn").hidden = true; });
+
+/* ---------------- agency documents (RAG upload) ---------------- */
+async function loadDocs() {
+  const r = await api("/agency/docs");
+  const box = $("docList");
+  box.innerHTML = "";
+  if (!r.ok) return;
+  const docs = r.data.docs || [];
+  if (!docs.length) { box.appendChild(el("div", "empty", "No documents yet. The assistant uses the default documents.")); return; }
+  docs.forEach(d => {
+    const row = el("div", "row");
+    row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line)";
+    const info = el("div");
+    info.appendChild(el("strong", null, d.title));
+    info.appendChild(el("div", "csub", d.chunks + " parts, " + d.chars + " characters, added " + d.added_utc + " UTC"));
+    const del = el("button", "ghost", "Delete");
+    del.type = "button";
+    del.onclick = async () => { await api("/agency/docs/" + d.id, "DELETE"); loadDocs(); };
+    row.appendChild(info); row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+$("docsBtn").addEventListener("click", () => { $("docs").hidden = false; $("docMsg").textContent = ""; loadDocs(); });
+$("docsClose").addEventListener("click", () => { $("docs").hidden = true; });
+$("docUpload").addEventListener("click", async () => {
+  const msg = $("docMsg");
+  msg.textContent = "";
+  const file = $("docFile").files[0];
+  let text = $("docText").value;
+  let title = $("docTitle").value.trim();
+  if (file) {
+    if (file.size > 100000) { msg.textContent = "The file is larger than 100 KB."; return; }
+    text = await file.text();
+    if (!title) title = file.name.replace(/\.[^.]+$/, "");
+  }
+  if (!text.trim()) { msg.textContent = "Choose a file or paste some text."; return; }
+  $("docUpload").disabled = true;
+  const r = await api("/agency/docs", "POST", { title: title || "Untitled", text });
+  $("docUpload").disabled = false;
+  if (!r.ok) { msg.textContent = r.data.error || "Upload failed."; return; }
+  $("docFile").value = ""; $("docText").value = ""; $("docTitle").value = "";
+  loadDocs();
 });
 
 /* ---------------- start ---------------- */
