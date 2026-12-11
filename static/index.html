@@ -307,6 +307,38 @@
   .empty.big strong { color: #0f1c3d; font-size: 18px; }
   .empty.big span { max-width: 320px; }
   @media (max-width: 600px) { .astats { grid-template-columns: 1fr; } }
+
+  /* ===== agency screen on a phone ===== */
+  @media (max-width: 700px) {
+    #agencyView.app { height: auto; min-height: 100%; padding: 10px; gap: 10px; }
+    #agencyView > header.abanner { flex-wrap: wrap; gap: 12px; padding: 14px 16px; border-radius: 20px; margin-bottom: 0; }
+    .abanner .brand { width: 100%; }
+    .abanner .actions { width: 100%; flex-wrap: wrap; gap: 8px; }
+    .abanner .actions .ghost { flex: 1 1 0; text-align: center; padding: 9px 10px; font-size: 14px; white-space: nowrap; }
+    .abanner .actions .badge { display: none; }
+    .abanner::after { width: 100%; opacity: .14; }
+    .astats { grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 0; }
+    .astat { flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px; border-left-width: 4px; border-radius: 14px; }
+    .astat b { font-size: 22px; } .astat span { font-size: 12px; }
+    .agency-grid { grid-template-columns: 1fr; flex: none; gap: 10px; }
+    .agency-grid .panel { border-radius: 20px; padding: 14px; }
+    .agency-grid > aside.panel { max-height: 42vh; }
+    #custPane { min-height: 55vh; }
+    #custThread { max-height: 45vh; }
+    .empty.big { padding: 40px 16px; }
+  }
+
+  /* ===== customer navbar on a phone ===== */
+  @media (max-width: 600px) {
+    .nav { gap: 8px; padding: 8px 12px; }
+    .nav .brand { gap: 8px; min-width: 0; }
+    .nav h1 { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .nav .logo { width: 36px; height: 36px; flex: none; }
+    .nav .actions { gap: 6px; flex: none; }
+    .nav .actions .badge { display: none; }
+    .nav .actions .ghost { padding: 7px 11px; font-size: 13px; white-space: nowrap; }
+    .hero-in h2 { font-size: 28px; }
+  }
 </style>
 </head>
 <body>
@@ -524,7 +556,7 @@
     <section class="panel" id="custPane">
       <div class="empty big" id="custEmpty">
         <svg viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="#1d4ed8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14h44a4 4 0 0 1 4 4v22a4 4 0 0 1-4 4H30l-12 10V44h-8a4 4 0 0 1-4-4V18a4 4 0 0 1 4-4z"/><path d="M20 26h24M20 34h14"/></svg>
-        <strong>Choose a customer</strong><span>Pick a name on the left to read the chat, see leads and reply when they need you.</span>
+        <strong>Choose a customer</strong><span>Pick a name from the list to read the chat, see leads and reply when they need you.</span>
       </div>
       <div id="custDetail" hidden>
         <strong id="custName"></strong>
