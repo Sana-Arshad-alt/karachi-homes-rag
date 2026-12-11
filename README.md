@@ -20,6 +20,7 @@ One AI assistant per agency. There are four agencies, one per area: DHA, Bahria 
 
 Part	What it does
 RAG	Fees, plans, policies and society information are answered from our documents, retrieved with embeddings (ChromaDB). The answer is written only from the retrieved text.
+Agency documents	Each agency uploads its own documents (.md or .txt) from its Documents page. The assistant searches the agency's own uploads first, then the default documents. Other agencies never see them.
 Real listings	1,829 Karachi listings, filtered by area, type, bedrooms and price, shown as property cards.
 Agent with tools	A tool-calling agent decides which tool to use, step by step, until it can answer (see the tool list below).
 Recommendations	The customer's saved preferences (budget, bedrooms, type, size) are scored against the listings. Each recommendation shows a match percent and the reason.
@@ -63,6 +64,7 @@ save_lead	Saves name and contact and scores the lead Hot, Warm or Cold.
 check_available_slots / book_site_visit	Site visits with 24 hours notice, fixed slots and no double booking.
 send_confirmation	E-mails the visit confirmation (Gmail SMTP, fixed template, one e-mail per booking).
 negotiate_discount	Fixed rules decide the discount: cash 3%, booked visit +1%, Hot lead +1%, maximum 5%. The LLM only communicates it and cannot invent one.
+search_knowledge (agency uploads)	Searches the agency's own uploaded documents first, then the default documents.
 save_preferences	Remembers the customer's budget, bedrooms, type and size.
 recommend_properties	Scores listings (budget 40, bedrooms 25, type 20, size 15) and returns the top matches with reasons.
 escalate_to_agent	Opens a hand-over request for the human agency.
@@ -72,7 +74,7 @@ The maths (prices, installments, EMI, discounts, scores) is always done in Pytho
 5. Roles and data isolation
 	Customer	Agency
 Sign up	Yes, chooses one of the 4 agencies	No. The 4 agency accounts are created by the platform.
-Sees	Own chats, visits, offers, preferences and hand-over requests ("My activity"), and only listings of the chosen agency's area	Own customers, their full chats, leads, visits, offers and the hand-over requests
+Sees	Own chats, visits, offers, preferences and hand-over requests ("My activity"), and only listings of the chosen agency's area	Own customers, their full chats, leads, visits, offers, the hand-over requests and its own uploaded documents
 Human hand-over	Waits for the reply in the same chat	Opens the customer, reads the chat, replies, marks resolved
 
 Agency-only pages return 403 to customers. Every query is scoped on the server by the account id.
@@ -123,7 +125,8 @@ The agency, customer and area limits come from the server session, never from th
 There is no e-mail verification and no password reset, so this is not production ready.
 12. Limitations
 Listings are a 2023 snapshot, not live data.
-The knowledge documents are shared by all agencies. Per-agency uploads are a next step.
+Agency uploads accept only .md and .txt (up to 100 KB, 10 documents). PDF upload is a next step. The default documents are still shared by all agencies and are used when an agency has uploaded nothing.
+One email belongs to one agency. A customer who wants another agency uses another email.
 Visit-confirmation e-mails need a host that allows outgoing SMTP. Some free hosts block it.
 The test questions were written by the same author as the documents, so scores are optimistic. eval_rag.py was last run before the agent was added, so re-run it for fresh numbers.
 Very short Roman Urdu messages can get an English answer.
